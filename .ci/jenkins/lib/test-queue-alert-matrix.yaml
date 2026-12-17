@@ -1,0 +1,122 @@
+---
+# Test-only matrix: two Slurm allocations in parallel, driven by build parameters,
+# to exercise the queue-delay alert of swx-jenkins-lib. Not part of any PR.
+
+job: test-slurm-queue-alert
+
+failFast: false
+
+timeout_minutes: 60
+
+registry_host: il.artifactory.nvidia.com
+registry_auth: svc-nixl-il-artifactory-token
+registry_path: /sw-nbu-swx-nixl-docker-local/ci
+
+kubernetes:
+  cloud: il-ipp-blossom-prod
+  namespace: nbu-swx-nixl
+  limits: "{memory: 2Gi, cpu: 1000m}"
+  requests: "{memory: 1Gi, cpu: 500m}"
+
+env:
+  SLURM_PARTITION: gb200nvl72_ci
+  SLURM_HEAD_NODE: dlcluster.nvidia.com
+  SLURM_HEAD_USER: svc-nixl
+  SLURM_ACCOUNT: 'oberon-gb-ci'
+  SSH_CREDENTIALS_ID: 'svc-nixl-ssh_key'
+  JOB_ID_FILE_ROOT: "/mnt/pvc/${JOB_BASE_NAME}"
+
+pvc_volumes:
+  - {claimName: nbu-swx-nixl-pvc, mountPath: /mnt/pvc, readOnly: false}
+
+runs_on_dockers:
+  - {
+     name: 'build_helper_dl',
+     url: 'il.artifactory.nvidia.com/sw-nbu-swx-nixl-docker-local/ci/aarch64/build_helper_dl:bd782c36',
+     arch: 'aarch64'
+    }
+
+matrix:
+  axes:
+    arch:
+      - aarch64
+
+taskName: "${name}/${arch}/${axis_index}"
+
+steps:
+  - name: Allocate A
+    containerSelector: "{name: 'build_helper_dl'}"
+    parallel: true
+    shell: action
+    module: slurmCI
+    run: allocation
+    args:
+      partition: "${SLURM_PARTITION}"
+      headNode: "${SLURM_HEAD_NODE}"
+      headUser: "${SLURM_HEAD_USER}"
+      nodes: "1"
+      jobTimeout: "00:05:00"
+      immediateTimeout: "${IMMEDIATE}"
+      jobName: "${JOB_BASE_NAME}-a-${BUILD_NUMBER}"
+      jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_a_${BUILD_NUMBER}.txt"
+      credentialsId: "${SSH_CREDENTIALS_ID}"
+      queueAlertAfter: "${ALERT_AFTER}"
+      queuePollInterval: "${POLL}"
+      queueAlertGithubCredentialsId: "${GH_CRED}"
+      queueAlertGithubRepo: "${GH_REPO}"
+      queueAlertGithubPr: "${GH_PR}"
+      extraArgs: [
+        "--account=${SLURM_ACCOUNT}",
+        "--gres=gpu:1",
+        "--mem=8G",
+        "--mincpus=2",
+        "--begin=${BEGIN_A}"
+      ]
+
+  - name: Allocate B
+    containerSelector: "{name: 'build_helper_dl'}"
+    parallel: true
+    shell: action
+    module: slurmCI
+    run: allocation
+    args:
+      partition: "${SLURM_PARTITION}"
+      headNode: "${SLURM_HEAD_NODE}"
+      headUser: "${SLURM_HEAD_USER}"
+      nodes: "1"
+      jobTimeout: "00:05:00"
+      immediateTimeout: "${IMMEDIATE}"
+      jobName: "${JOB_BASE_NAME}-b-${BUILD_NUMBER}"
+      jobIdFile: "${JOB_ID_FILE_ROOT}/job_id_b_${BUILD_NUMBER}.txt"
+      credentialsId: "${SSH_CREDENTIALS_ID}"
+      queueAlertAfter: "${ALERT_AFTER}"
+      queuePollInterval: "${POLL}"
+      queueAlertGithubCredentialsId: "${GH_CRED}"
+      queueAlertGithubRepo: "${GH_REPO}"
+      queueAlertGithubPr: "${GH_PR}"
+      extraArgs: [
+        "--account=${SLURM_ACCOUNT}",
+        "--gres=gpu:1",
+        "--mem=8G",
+        "--mincpus=2",
+        "--begin=${BEGIN_B}"
+      ]
+
+  - name: Show job id files
+    containerSelector: "{name: 'build_helper_dl'}"
+    parallel: false
+    run: |
+      ls -la "${JOB_ID_FILE_ROOT}/"
+      for f in "${JOB_ID_FILE_ROOT}"/job_id_*_"${BUILD_NUMBER}".txt; do echo "$f: $(cat "$f")"; done
+
+pipeline_stop:
+  containerSelector: "{name: 'build_helper_dl'}"
+  parallel: false
+  shell: action
+  module: slurmCI
+  run: stopAllForBuild
+  args:
+    credentialsId: "${SSH_CREDENTIALS_ID}"
+    headNode: "${SLURM_HEAD_NODE}"
+    headUser: "${SLURM_HEAD_USER}"
+    jobIdDir: "${JOB_ID_FILE_ROOT}"
