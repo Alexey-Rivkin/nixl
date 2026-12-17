@@ -1,0 +1,116 @@
+# Slurm queue monitor. Every 30 minutes, mails the Teams channel about CI builds
+# whose dlcluster allocation has been pending for QUEUE_ALERT_AFTER seconds or
+# more (a job parameter, 3 hours by default), once per build.
+---
+job: nixl-ci-queue-monitor
+
+timeout_minutes: 15
+
+kubernetes:
+  cloud: il-ipp-blossom-prod
+  namespace: nbu-swx-nixl
+  limits: "{memory: 1Gi, cpu: 500m}"
+  requests: "{memory: 1Gi, cpu: 250m}"
+
+runs_on_dockers:
+  - { name: "monitor", url: "dockerhub.nvidia.com/ubuntu:24.04", arch: "x86_64" }
+
+credentials:
+  - {credentialsId: 'svc-nixl-ssh_key', type: 'sshUserPrivateKey', keyFileVariable: 'SSH_KEY_FILE'}
+
+pvc_volumes:
+  - {claimName: nbu-swx-nixl-pvc, mountPath: /mnt/pvc, readOnly: false}
+
+env:
+  SLURM_HEAD_NODE: dlcluster.nvidia.com
+  SLURM_HEAD_USER: svc-nixl
+  # <label> in the Slurm job names "<Jenkins job>-<label>-<build number>-<hex>", as a regex.
+  ALLOCATION_LABELS: "vllm|sglang"
+  # The builds already reported (the last 1000).
+  STATE_FILE: "/mnt/pvc/${JOB_BASE_NAME}/reported-builds.txt"
+  MAIL_FROM: "jenkins@nvidia.com"
+
+steps:
+  - name: Scan the Slurm queue
+    credentialsId: 'svc-nixl-ssh_key'
+    run: |
+      apt-get update -qq && apt-get install -y -qq openssh-client > /dev/null
+      .ci/scripts/slurm-queue-monitor.sh
+
+  - name: Send the alert
+    shell: action
+    module: groovy
+    run: |
+      def rows = readFile('queue-alert.tsv').trim()
+      if (rows) {
+          def wait = { seconds -> String.format('%dh %02dm', seconds.intdiv(3600), seconds.intdiv(60) % 60) }
+          def escape = { text -> text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;') }
+          def links = [:]
+          def table = ''
+          for (row in rows.split('\n')) {
+              // <seconds waited> <job>/<number> <partition> <reason> <position> <pending in partition>
+              def col = row.split('\t')
+              def build = col[1].tokenize('/')
+              if (!links[col[1]]) {
+                  links[col[1]] = '-'
+                  try {
+                      // The pull request is in the githubData parameter of the build
+                      // (issue: /build comment payload, pull_request: push payload).
+                      def data = Jenkins.instance.getItemByFullName(build[0])?.
+                          getBuildByNumber(build[1] as int)?.getAction(hudson.model.ParametersAction)?.
+                          getParameters()?.find { it.name == 'githubData' }?.value
+                      def pr = new groovy.json.JsonSlurper().parseText(data)
+                      pr = pr.issue ?: pr.pull_request
+                      links[col[1]] = "<a href=\"${pr.html_url}\">#${pr.number}</a>".toString()
+                  } catch (err) {
+                      echo "No pull request for ${col[1]}: ${err}"
+                  }
+              }
+              def url = "${env.JENKINS_URL}job/${build[0]}/${build[1]}/"
+              table += "<tr><td>${links[col[1]]}</td><td><a href=\"${url}\">${build[0]} #${build[1]}</a></td>" +
+                  "<td>${escape(col[2])}</td><td>${wait(col[0] as int)}</td>" +
+                  "<td>${escape(col[3])}</td><td>${col[4]} of ${col[5]}</td></tr>\n"
+          }
+          def title = "waiting for a ${env.SLURM_HEAD_NODE} slot for over " +
+              wait(params.QUEUE_ALERT_AFTER as int)
+          // The secret holds the Teams channel address; ALERT_MAIL_TO replaces it for a test run.
+          withCredentials([string(credentialsId: 'nixl-queue-alert-mail-to', variable: 'QUEUE_ALERT_MAIL_TO')]) {
+              try {
+                  mail(from: env.MAIL_FROM,
+                       to: params.ALERT_MAIL_TO ?: env.QUEUE_ALERT_MAIL_TO,
+                       mimeType: 'text/html',
+                       subject: "NIXL CI: ${links.size()} build(s) ${title}",
+                       body: "<p>NIXL CI builds ${title}:</p>\n" +
+                           '<table border="1" cellpadding="4" cellspacing="0">\n' +
+                           '<tr><th>Pull request</th><th>Build</th><th>Partition</th><th>Waiting</th>' +
+                           '<th>Reason</th><th>Queue position by priority</th></tr>\n' +
+                           table + '</table>\n' +
+                           "<p>Sent by <a href=\"${env.BUILD_URL}\">the queue monitor</a>.</p>")
+              } catch (err) {
+                  // A mail error can name the recipient: print it here, where it is masked.
+                  echo "Mail error: ${err}"
+                  error('Sending the queue alert failed.')
+              }
+          }
+          echo 'Queue alert sent.'
+          // Recorded after the mail, so a failed mail is retried on the next run. A
+          // test run records nothing, so the channel still gets the alert.
+          if (!params.ALERT_MAIL_TO) {
+              sh 'cp queue-alert.state "${STATE_FILE}.tmp" && mv "${STATE_FILE}.tmp" "${STATE_FILE}"'
+          }
+      }
+
+taskName: '${name}'
+
+# Mail the unattended monitor only when it fails.
+pipeline_stop:
+  shell: action
+  module: groovy
+  containerSelector: "{name: 'monitor'}"
+  run: |
+    def jobStatus = currentBuild.result ?: 'SUCCESS'
+    if (jobStatus != 'SUCCESS' && params.MAIL_TO) {
+        mail(from: env.MAIL_FROM, to: params.MAIL_TO,
+             subject: "Job '${env.JOB_NAME} [${env.BUILD_NUMBER}]' - ${jobStatus}",
+             body: "${env.BUILD_URL}console")
+    }
