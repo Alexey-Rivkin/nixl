@@ -28,14 +28,14 @@
 #include <string>
 #include <map>
 
-using lock_guard = const std::lock_guard<std::mutex>;
-
 const std::string backendPluginPrefix = "libplugin_";
 const std::string telemetryPluginPrefix = "libtelemetry_exporter_";
-const std::string tracePluginPrefix = "libtrace_backend_";
 const std::string kPluginSuffix = ".so";
 const std::string kUcxPluginName = "UCX";
-const std::string kUcxDeepBindVar = "NIXL_UCX_DEEPBIND";
+const std::string ucx_deep_bind_var = "NIXL_PLUGIN_UCX_DEEPBIND";
+const std::string deprecated_ucx_deep_bind_var = "NIXL_UCX_DEEPBIND";
+const std::string prometheus_plugin_name = "prometheus";
+const std::string prometheus_mp_plugin_name = "prometheus_mp";
 
 // pluginHandle implementation
 nixlBackendPluginHandle::nixlBackendPluginHandle(void *handle, nixlBackendPlugin *plugin)
@@ -189,88 +189,15 @@ telemetryLoader(void *handle, const std::string &plugin_path) {
         return nullptr;
     }
 
-    if (plugin->api_version != nixl_telemetry_plugin_api_version::V2) {
+    if (plugin->api_version != NIXL_TELEMETRY_PLUGIN_API_VERSION) {
         NIXL_ERROR << "Plugin API version mismatch for " << plugin_path << ": expected "
-                   << static_cast<unsigned int>(nixl_telemetry_plugin_api_version::V2) << ", got "
+                   << static_cast<unsigned int>(NIXL_TELEMETRY_PLUGIN_API_VERSION) << ", got "
                    << static_cast<unsigned int>(plugin->api_version);
         dlclose(handle);
         return nullptr;
     }
 
     return std::make_shared<const nixlTelemetryPluginHandle>(handle, plugin);
-}
-} // namespace
-
-nixlTracePluginHandle::nixlTracePluginHandle(void *handle, nixlTracePlugin *plugin)
-    : nixlPluginHandle(handle),
-      plugin_(plugin) {}
-
-nixlTracePluginHandle::~nixlTracePluginHandle() {
-    if (handle_) {
-        typedef void (*fini_func_t)();
-        fini_func_t fini = (fini_func_t)dlsym(handle_, "nixl_trace_plugin_fini");
-        if (fini) {
-            fini();
-        }
-        dlclose(handle_);
-        handle_ = nullptr;
-        plugin_ = nullptr;
-    }
-}
-
-std::unique_ptr<nixl::trace::TraceBackend>
-nixlTracePluginHandle::createBackend(const nixlTraceBackendInitParams &init_params) const {
-    if (plugin_ && plugin_->create_backend) {
-        return plugin_->create_backend(init_params);
-    }
-    return nullptr;
-}
-
-const char *
-nixlTracePluginHandle::getName() const {
-    if (plugin_) {
-        return plugin_->getName().c_str();
-    }
-    return "unknown";
-}
-
-const char *
-nixlTracePluginHandle::getVersion() const {
-    if (plugin_) {
-        return plugin_->getVersion().c_str();
-    }
-    return "unknown";
-}
-
-namespace {
-// Trace plugin loader
-std::shared_ptr<const nixlPluginHandle>
-traceLoader(void *handle, const std::string &plugin_path) {
-    typedef nixlTracePlugin *(*init_func_t)();
-    init_func_t init = (init_func_t)dlsym(handle, "nixl_trace_plugin_init");
-    if (!init) {
-        NIXL_ERROR << "Failed to find nixl_trace_plugin_init in " << plugin_path << ": "
-                   << dlerror();
-        dlclose(handle);
-        return nullptr;
-    }
-
-    nixlTracePlugin *plugin = init();
-    if (!plugin) {
-        NIXL_ERROR << "Plugin initialization failed for " << plugin_path;
-        dlclose(handle);
-        return nullptr;
-    }
-
-    if (plugin->api_version != nixl_trace_plugin_api_version::V1) {
-        NIXL_ERROR << "Plugin API version mismatch for " << plugin_path << ": expected "
-                   << static_cast<unsigned int>(nixl_trace_plugin_api_version::V1) << ", got "
-                   << static_cast<unsigned int>(plugin->api_version);
-        dlclose(handle);
-        return nullptr;
-    }
-
-    return std::make_shared<const nixlTracePluginHandle>(handle, plugin);
 }
 } // namespace
 
@@ -321,10 +248,11 @@ shouldDeepBindPlugin(const std::string &plugin_name) {
 
     try {
         /* TODO: check if RTLD_DEEPBIND is needed at all for UCX/NIXL */
-        return nixl::config::getValueDefaulted<bool>(kUcxDeepBindVar, false);
+        return nixl::config::getValueDefaulted<bool>(
+            ucx_deep_bind_var, deprecated_ucx_deep_bind_var, false);
     }
     catch (const std::exception &e) {
-        NIXL_WARN << "Invalid " << kUcxDeepBindVar
+        NIXL_WARN << "Invalid " << ucx_deep_bind_var
                   << " value, enabling RTLD_DEEPBIND: " << e.what();
         return true;
     }
@@ -351,7 +279,7 @@ nixlPluginManager::loadPluginFromPath(const std::string &plugin_path,
 
     void *handle = dlopen(plugin_path.c_str(), flags);
     if (!handle) {
-        NIXL_INFO << "Failed to load plugin from " << plugin_path << ": " << dlerror();
+        NIXL_WARN << "Failed to load plugin from " << plugin_path << ": " << dlerror();
         return nullptr;
     }
 
@@ -362,7 +290,7 @@ void
 nixlPluginManager::discoverPluginsFromList(const std::string &filename) {
     auto plugins = loadPluginList(filename);
 
-    const lock_guard lg(lock);
+    const std::lock_guard lock(mutex_);
 
     for (const auto& pair : plugins) {
         const std::string& name = pair.first;
@@ -442,7 +370,7 @@ nixlPluginManager::addPluginDirectory(const std::string &directory) {
     }
 
     {
-        lock_guard lg(lock);
+        const std::lock_guard lock(mutex_);
 
         // Check if directory is already in the list
         for (const auto& dir : plugin_dirs_) {
@@ -476,7 +404,17 @@ nixlPluginManager::composePluginPath(const std::string &dir,
 
 std::shared_ptr<const nixlBackendPluginHandle>
 nixlPluginManager::loadBackendPlugin(const std::string &plugin_name) {
-    lock_guard lg(lock);
+    const std::lock_guard lock(mutex_);
+
+    const auto plugin_handle = loadBackendPluginImpl(plugin_name);
+    if (plugin_handle) {
+        loaded_backend_plugins_.try_emplace(plugin_name, plugin_handle);
+    }
+    return plugin_handle;
+}
+
+std::shared_ptr<const nixlBackendPluginHandle>
+nixlPluginManager::loadBackendPluginImpl(const std::string &plugin_name) const {
 
     // Check if the plugin is already loaded
     // Static Plugins are preloaded so return handle
@@ -493,10 +431,7 @@ nixlPluginManager::loadBackendPlugin(const std::string &plugin_name) {
             auto plugin_handle =
                 loadPluginFromPath(plugin_path, backendLoader, shouldDeepBindPlugin(plugin_name));
             if (plugin_handle) {
-                auto backend_plugin =
-                    std::dynamic_pointer_cast<const nixlBackendPluginHandle>(plugin_handle);
-                loaded_backend_plugins_[plugin_name] = backend_plugin;
-                return backend_plugin;
+                return std::dynamic_pointer_cast<const nixlBackendPluginHandle>(plugin_handle);
             }
         }
     }
@@ -516,10 +451,7 @@ nixlPluginManager::loadBackendPlugin(const std::string &plugin_name) {
         auto plugin_handle =
             loadPluginFromPath(plugin_path, backendLoader, shouldDeepBindPlugin(plugin_name));
         if (plugin_handle) {
-            auto backend_plugin =
-                std::dynamic_pointer_cast<const nixlBackendPluginHandle>(plugin_handle);
-            loaded_backend_plugins_[plugin_name] = backend_plugin;
-            return backend_plugin;
+            return std::dynamic_pointer_cast<const nixlBackendPluginHandle>(plugin_handle);
         }
     }
 
@@ -530,7 +462,7 @@ nixlPluginManager::loadBackendPlugin(const std::string &plugin_name) {
 
 std::shared_ptr<const nixlTelemetryPluginHandle>
 nixlPluginManager::loadTelemetryPlugin(const std::string &plugin_name) {
-    lock_guard lg(lock);
+    const std::lock_guard lock(mutex_);
 
     // Check if the plugin is already loaded
     auto it = loaded_telemetry_plugins_.find(plugin_name);
@@ -538,9 +470,18 @@ nixlPluginManager::loadTelemetryPlugin(const std::string &plugin_name) {
         return it->second;
     }
 
+    const std::string &file_name =
+        plugin_name == prometheus_plugin_name ? prometheus_mp_plugin_name : plugin_name;
+    it = loaded_telemetry_plugins_.find(file_name);
+    if (it != loaded_telemetry_plugins_.end()) {
+        const auto telemetry_plugin = it->second;
+        loaded_telemetry_plugins_[plugin_name] = telemetry_plugin;
+        return telemetry_plugin;
+    }
+
     // Try to load the plugin from all registered directories
     for (const auto &dir : plugin_dirs_) {
-        std::string plugin_path = composePluginPath(dir, telemetryPluginPrefix, plugin_name);
+        std::string plugin_path = composePluginPath(dir, telemetryPluginPrefix, file_name);
         if (plugin_path.empty()) {
             continue;
         }
@@ -554,6 +495,7 @@ nixlPluginManager::loadTelemetryPlugin(const std::string &plugin_name) {
         if (plugin_handle) {
             auto telemetry_plugin =
                 std::dynamic_pointer_cast<const nixlTelemetryPluginHandle>(plugin_handle);
+            loaded_telemetry_plugins_[file_name] = telemetry_plugin;
             loaded_telemetry_plugins_[plugin_name] = telemetry_plugin;
             return telemetry_plugin;
         }
@@ -563,33 +505,29 @@ nixlPluginManager::loadTelemetryPlugin(const std::string &plugin_name) {
     return nullptr;
 }
 
-std::shared_ptr<const nixlTracePluginHandle>
-nixlPluginManager::loadTracePlugin(const std::string &plugin_name) {
-    lock_guard lg(lock);
+std::shared_ptr<const nixlPluginHandle>
+nixlPluginManager::loadPlugin(const std::string &plugin_prefix,
+                              const std::string &plugin_name,
+                              nixlPluginLoaderFunc loader) {
+    const std::lock_guard lock(mutex_);
 
-    // Check if the plugin is already loaded
-    auto it = loaded_trace_plugins_.find(plugin_name);
-    if (it != loaded_trace_plugins_.end()) {
+    const auto key = std::make_pair(plugin_prefix, plugin_name);
+    if (const auto it = loaded_plugins_.find(key); it != loaded_plugins_.end()) {
         return it->second;
     }
 
-    // Try to load the plugin from all registered directories
     for (const auto &dir : plugin_dirs_) {
-        std::string plugin_path = composePluginPath(dir, tracePluginPrefix, plugin_name);
+        const std::string plugin_path = composePluginPath(dir, plugin_prefix, plugin_name);
         if (plugin_path.empty() || !std::filesystem::exists(plugin_path)) {
             continue;
         }
 
-        auto plugin_handle = loadPluginFromPath(plugin_path, traceLoader);
+        auto plugin_handle = loadPluginFromPath(plugin_path, loader);
         if (plugin_handle) {
-            auto trace_plugin =
-                std::dynamic_pointer_cast<const nixlTracePluginHandle>(plugin_handle);
-            loaded_trace_plugins_[plugin_name] = trace_plugin;
-            return trace_plugin;
+            loaded_plugins_[key] = plugin_handle;
+            return plugin_handle;
         }
     }
-
-    NIXL_INFO << "Failed to load trace plugin '" << plugin_name << "' from any directory";
     return nullptr;
 }
 
@@ -615,7 +553,7 @@ nixlPluginManager::discoverBackendPlugin(const std::string &filename) {
     if (startsWith(filename, backendPluginPrefix) && endsWith(filename, kPluginSuffix)) {
         std::string plugin_name = extractPluginName(filename, backendPluginPrefix);
 
-        const lock_guard lg(lock);
+        const std::lock_guard lock(mutex_);
         if (loaded_backend_plugins_.find(plugin_name) == loaded_backend_plugins_.end()) {
             discovered_backend_plugins_.insert(plugin_name);
             NIXL_INFO << "Discovered backend plugin: " << plugin_name;
@@ -632,14 +570,6 @@ nixlPluginManager::discoverTelemetryPlugin(const std::string &filename) {
 }
 
 void
-nixlPluginManager::discoverTracePlugin(const std::string &filename) {
-    if (startsWith(filename, tracePluginPrefix) && endsWith(filename, kPluginSuffix)) {
-        std::string plugin_name = extractPluginName(filename, tracePluginPrefix);
-        NIXL_INFO << "Discovered trace plugin: " << plugin_name;
-    }
-}
-
-void
 nixlPluginManager::discoverPluginsFromDir(const std::filesystem::path &dirpath) {
     std::error_code ec;
     std::filesystem::directory_iterator dir_iter(dirpath, ec);
@@ -652,12 +582,11 @@ nixlPluginManager::discoverPluginsFromDir(const std::filesystem::path &dirpath) 
         std::string filename = entry.path().filename().string();
         discoverBackendPlugin(filename);
         discoverTelemetryPlugin(filename);
-        discoverTracePlugin(filename);
     }
 }
 
 void
-nixlPluginManager::unloadBackendPlugin(const nixl_backend_t &plugin_name) {
+nixlPluginManager::unloadBackendPluginForUnitTest(const nixl_backend_t &plugin_name) {
     // Do not unload static plugins
     for (const auto &splugin : getBackendStaticPlugins()) {
         if (splugin.name == plugin_name) {
@@ -665,28 +594,27 @@ nixlPluginManager::unloadBackendPlugin(const nixl_backend_t &plugin_name) {
         }
     }
 
-    lock_guard lg(lock);
-
+    const std::lock_guard lock(mutex_);
     loaded_backend_plugins_.erase(plugin_name);
 }
 
-void
-nixlPluginManager::unloadTelemetryPlugin(const nixl_telemetry_plugin_t &plugin_name) {
-    // Do not unload static plugins
-    for (const auto &splugin : getTelemetryStaticPlugins()) {
-        if (splugin.name == plugin_name) {
-            return;
-        }
+nixl_status_t
+nixlPluginManager::getBackendParams(const nixl_backend_t &type,
+                                    nixl_mem_list_t &mems,
+                                    nixl_b_params_t &params) const {
+    const std::lock_guard lock(mutex_);
+
+    if (const auto plugin = loadBackendPluginImpl(type)) {
+        mems = plugin->getBackendMems();
+        params = plugin->getBackendOptions();
+        return NIXL_SUCCESS;
     }
-
-    lock_guard lg(lock);
-
-    loaded_telemetry_plugins_.erase(plugin_name);
+    return NIXL_ERR_NOT_FOUND;
 }
 
 std::shared_ptr<const nixlBackendPluginHandle>
 nixlPluginManager::getBackendPlugin(const nixl_backend_t &plugin_name) {
-    lock_guard lg(lock);
+    const std::lock_guard lock(mutex_);
 
     auto it = loaded_backend_plugins_.find(plugin_name);
     if (it != loaded_backend_plugins_.end()) {
@@ -697,7 +625,7 @@ nixlPluginManager::getBackendPlugin(const nixl_backend_t &plugin_name) {
 
 std::shared_ptr<const nixlTelemetryPluginHandle>
 nixlPluginManager::getTelemetryPlugin(const nixl_telemetry_plugin_t &plugin_name) {
-    lock_guard lg(lock);
+    const std::lock_guard lock(mutex_);
     auto it = loaded_telemetry_plugins_.find(plugin_name);
     if (it != loaded_telemetry_plugins_.end()) {
         return it->second;
@@ -725,7 +653,7 @@ nixlBackendPluginHandle::getBackendMems() const {
 
 std::vector<nixl_backend_t>
 nixlPluginManager::getLoadedBackendPluginNames() {
-    lock_guard lg(lock);
+    const std::lock_guard lock(mutex_);
 
     std::vector<nixl_backend_t> names;
     for (const auto &pair : loaded_backend_plugins_) {
@@ -736,7 +664,7 @@ nixlPluginManager::getLoadedBackendPluginNames() {
 
 std::vector<nixl_backend_t>
 nixlPluginManager::getAvailBackendPluginNames() {
-    const lock_guard lg(lock);
+    const std::lock_guard lock(mutex_);
 
     std::vector<nixl_backend_t> names;
     for (const auto &pair : loaded_backend_plugins_) {
@@ -753,7 +681,7 @@ nixlPluginManager::getAvailBackendPluginNames() {
 
 std::vector<nixl_telemetry_plugin_t>
 nixlPluginManager::getLoadedTelemetryPluginNames() {
-    lock_guard lg(lock);
+    const std::lock_guard lock(mutex_);
 
     std::vector<nixl_telemetry_plugin_t> names;
     for (const auto &pair : loaded_telemetry_plugins_) {
@@ -765,7 +693,7 @@ nixlPluginManager::getLoadedTelemetryPluginNames() {
 void
 nixlPluginManager::registerBackendStaticPlugin(const std::string &name,
                                                nixlStaticPluginCreatorFunc creator) {
-    lock_guard lg(lock);
+    const std::lock_guard lock(mutex_);
 
     nixlBackendStaticPluginInfo info;
     info.name = name;
@@ -785,7 +713,7 @@ nixlPluginManager::registerBackendStaticPlugin(const std::string &name,
 void
 nixlPluginManager::registerTelemetryStaticPlugin(const std::string &name,
                                                  nixlTelemetryStaticPluginCreatorFunc creator) {
-    lock_guard lg(lock);
+    const std::lock_guard lock(mutex_);
 
     nixlTelemetryStaticPluginInfo info;
     info.name = name;
@@ -835,6 +763,12 @@ void nixlPluginManager::registerBuiltinPlugins() {
     NIXL_REGISTER_STATIC_PLUGIN(Backend, GDS_MT)
 #endif
 
+#ifdef STATIC_PLUGIN_AIS
+#ifndef DISABLE_AIS_BACKEND
+    NIXL_REGISTER_STATIC_PLUGIN(Backend, AIS)
+#endif
+#endif
+
 #ifdef STATIC_PLUGIN_POSIX
     NIXL_REGISTER_STATIC_PLUGIN(Backend, POSIX)
 #endif
@@ -847,6 +781,18 @@ void nixlPluginManager::registerBuiltinPlugins() {
     NIXL_REGISTER_STATIC_PLUGIN(Backend, OBJ)
 #endif
 
+#ifdef STATIC_PLUGIN_REDIS
+    NIXL_REGISTER_STATIC_PLUGIN(Backend, REDIS)
+#endif
+
+#ifdef STATIC_PLUGIN_WQS
+    NIXL_REGISTER_STATIC_PLUGIN(Backend, WQS)
+#endif
+
+#ifdef STATIC_PLUGIN_DAOS
+    NIXL_REGISTER_STATIC_PLUGIN(Backend, DAOS)
+#endif
+
 #ifdef STATIC_PLUGIN_MOONCAKE
     NIXL_REGISTER_STATIC_PLUGIN(Backend, MOONCAKE)
 #endif
@@ -857,6 +803,9 @@ void nixlPluginManager::registerBuiltinPlugins() {
 
 #ifdef STATIC_PLUGIN_INFINIA
     NIXL_REGISTER_STATIC_PLUGIN(Backend, INFINIA)
+#endif
+#ifdef STATIC_PLUGIN_DOCA_MEMOS
+    NIXL_REGISTER_STATIC_PLUGIN(Backend, DOCA_MEMOS)
 #endif
 
     NIXL_REGISTER_STATIC_PLUGIN(Telemetry, BUFFER)

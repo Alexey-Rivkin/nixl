@@ -25,6 +25,7 @@
 #include <set>
 #include <cassert>
 
+#include "absl/container/inlined_vector.h"
 #include "nixl_descriptors.h"
 #include "nixl.h"
 #include "backend/backend_engine.h"
@@ -107,6 +108,28 @@ public:
     int
     getCoveringIndex(const nixlBasicDesc &query) const;
 
+    bool
+    overlapsAny(const nixlBasicDesc &query) const noexcept;
+
+    enum class slot : uint8_t { FREE, EXACT, OVERLAP };
+
+    [[nodiscard]] std::pair<size_t, slot>
+    findSlot(const nixlBasicDesc &query) const noexcept;
+
+    // Insert at the free position returned by findSlot for this descriptor.
+    void
+    addDescAt(size_t index, nixlSectionDesc &&desc);
+
+    size_t
+    size() const noexcept {
+        return descs.size();
+    }
+
+    void
+    eraseDescAt(size_t index) {
+        descs.erase(descs.begin() + index);
+    }
+
     void
     resize(const size_t &count) override;
 
@@ -121,24 +144,42 @@ public:
 private:
     void
     addSortedDescs(std::vector<nixlSectionDesc> batch);
+
+    bool
+    usesUnboundedLen() const noexcept {
+        return type == BLK_SEG || type == OBJ_SEG || type == FILE_SEG;
+    }
+
+    void
+    normalizeSecDesc(nixlSectionDesc &desc) const noexcept {
+        if (usesUnboundedLen() && desc.len == 0) {
+            desc.len = SIZE_MAX;
+        }
+    }
+
+    void
+    normalizeSecDescBatch(std::vector<nixlSectionDesc> &batch) const noexcept {
+        if (!usesUnboundedLen()) {
+            return;
+        }
+        for (auto &d : batch) {
+            if (d.len == 0) {
+                d.len = SIZE_MAX;
+            }
+        }
+    }
+
+    nixlBasicDesc
+    normalizeQuery(const nixlBasicDesc &query) const noexcept {
+        if (!usesUnboundedLen() || query.len != 0) {
+            return query;
+        }
+        return nixlBasicDesc(query.addr, SIZE_MAX, query.devId);
+    }
 };
 
 using nixl_sec_dlist_t = nixlSecDescList;
 using section_map_t = std::map<section_key_t, nixlSecDescList>;
-
-/**
- * @brief Normalize a section descriptor for file-like segments.
- *
- * For BLK_SEG, OBJ_SEG, and FILE_SEG, a zero-length registration is stored
- * internally with len = SIZE_MAX (unlimited range).
- */
-inline nixlBasicDesc
-normalizeSecDesc(const nixlBasicDesc &desc, nixl_mem_t type) {
-    if ((type == BLK_SEG || type == OBJ_SEG || type == FILE_SEG) && desc.len == 0) {
-        return nixlBasicDesc(desc.addr, SIZE_MAX, desc.devId);
-    }
-    return desc;
-}
 
 class nixlMemSection {
     protected:
@@ -165,7 +206,12 @@ class nixlMemSection {
         nixl_status_t
         populate(const nixl_xfer_dlist_t &query,
                  nixlBackendEngine *backend,
-                 nixl_stride_dlist_t &resp) const;
+                 nixl_meta_stride_dlist_t &resp) const;
+
+        nixl_status_t
+        populate(const nixl_stride_dlist_t &query,
+                 nixlBackendEngine *backend,
+                 nixl_meta_stride_dlist_t &resp) const;
 
         [[nodiscard]] nixl_status_t
         addElement(const nixlRemoteDesc &query,
@@ -196,32 +242,49 @@ class nixlLocalSection : public nixlMemSection {
 
 
 class nixlRemoteSection : public nixlMemSection {
-    private:
-        std::string agentName;
-        // Per-connection id: a peer may reconnect under the same agentName, so
-        // invalidation matches this generation to avoid tearing down a newer connection.
-        uint64_t generation_;
+    // A tail append needs only the original size. Interior insertions also record
+    // their position so rollback can remove them in reverse insertion order.
+    struct Change {
+        section_map_t::iterator section;
+        size_t oldSize;
+        bool created;
+        std::vector<size_t> middle;
+    };
 
-        nixl_status_t addDescList (
-                           const nixl_reg_dlist_t &mem_elms,
-                           nixlBackendEngine *backend);
-    public:
-        explicit nixlRemoteSection(std::string agent_name) noexcept;
+    using changes_t = absl::InlinedVector<Change, 1>;
 
-        [[nodiscard]] uint64_t
-        getGeneration() const noexcept {
-            return generation_;
-        }
+    nixl_status_t
+    addDescList(const nixl_reg_dlist_t &descs, nixlBackendEngine *backend, changes_t &changes);
 
-        nixl_status_t loadRemoteData (nixlSerDes* deserializer,
-                                      backend_map_t &backendToEngineMap);
+    void
+    undo(const changes_t &changes) noexcept;
 
-        // When adding self as a remote agent for local operations
-        nixl_status_t
-        loadLocalData(nixlSecDescList mem_elms, nixlBackendEngine *backend);
-        void
-        removeLocalData(const nixl_reg_dlist_t &mem_elms, nixlBackendEngine &backend);
-        ~nixlRemoteSection();
+    std::string agentName;
+    bool valid_{true};
+
+public:
+    explicit nixlRemoteSection(std::string agent_name) noexcept;
+
+    nixl_status_t
+    loadRemoteData(nixlSerDes *deserializer, backend_map_t &backendToEngineMap);
+
+    // When adding self as a remote agent for local operations
+    nixl_status_t
+    loadLocalData(nixlSecDescList mem_elms, nixlBackendEngine *backend);
+    void
+    removeLocalData(const nixl_reg_dlist_t &mem_elms, nixlBackendEngine &backend);
+
+    void
+    invalidate() noexcept {
+        valid_ = false;
+    }
+
+    [[nodiscard]] bool
+    isValid() const noexcept {
+        return valid_;
+    }
+
+    ~nixlRemoteSection();
 };
 
 #endif

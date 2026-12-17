@@ -13,12 +13,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+if 'UCX' in static_plugins and not enabled_plugins.get('UCX')
+    error('UCX cannot be listed in static_plugins when UCX is disabled')
+endif
+
 if enabled_plugins.get('UCX')
-    if not ucx_dep.found() and is_explicit_enable
+    if not ucx_dep.found() and (is_explicit_enable or 'UCX' in static_plugins)
         error('UCX plugin requested but UCX dependency not found')
     elif ucx_dep.found()
         subdir('ucx')
     endif
+endif
+
+if 'NVCOMP' in static_plugins
+    error('NVCOMP does not support -Dstatic_plugins=NVCOMP')
+endif
+if enabled_plugins.get('NVCOMP')
+    subdir('nvcomp')
 endif
 
 if enabled_plugins.get('POSIX')
@@ -27,6 +38,44 @@ endif
 
 if enabled_plugins.get('OBJ')
     subdir('obj')
+endif
+
+if enabled_plugins.get('REDIS')
+    subdir('redis')
+endif
+
+if enabled_plugins.get('WQS')
+    subdir('wqs')
+endif
+
+if 'DAOS' in static_plugins and not enabled_plugins.get('DAOS')
+    error('DAOS listed in static_plugins must also be enabled')
+endif
+
+if enabled_plugins.get('DAOS')
+    daos_dfs_dep = dependency('dfs', required: false)
+    daos_client_dep = dependency('daos', required: false)
+    if not daos_dfs_dep.found()
+        daos_dfs_lib = cpp.find_library('dfs', required: false)
+        if daos_dfs_lib.found() and cpp.has_header('daos_fs.h')
+            daos_dfs_dep = daos_dfs_lib
+        endif
+    endif
+    if not daos_client_dep.found()
+        daos_client_dep = cpp.find_library('daos', required: false)
+    endif
+    daos_headers_found = false
+    if daos_dfs_dep.found() and daos_client_dep.found()
+        daos_headers_found = cpp.has_header(
+            'daos_fs.h', dependencies: [daos_dfs_dep]) and cpp.has_header(
+            'daos_obj_class.h', dependencies: [daos_client_dep])
+    endif
+    daos_deps_missing = not daos_dfs_dep.found() or not daos_client_dep.found() or not daos_headers_found
+    if daos_deps_missing and (is_explicit_enable or 'DAOS' in static_plugins)
+        error('DAOS plugin requested but libdfs, libdaos, or their development headers were not found')
+    elif not daos_deps_missing
+        subdir('daos')
+    endif
 endif
 
 if enabled_plugins.get('AZURE_BLOB')
@@ -41,30 +90,37 @@ if enabled_plugins.get('LIBFABRIC')
     endif
 endif
 
+# The "GDS" and "GDS_MT" backends are produced by a single plugin directory.
+# GDS exposes both batch and MT modes, while GDS_MT remains as a compatibility
+# entry point for MT mode.
 disable_gds_backend = get_option('disable_gds_backend')
-if enabled_plugins.get('GDS')
-    if (disable_gds_backend or not cuda_dep.found()) and is_explicit_enable
+if enabled_plugins.get('GDS') or enabled_plugins.get('GDS_MT')
+    if (disable_gds_backend or not cuda_dep.found() or not taskflow_proj.found()) and is_explicit_enable
         if disable_gds_backend
-            error('GDS plugin requested but GDS backend is disabled')
+            error('GDS/GDS_MT plugin requested but GDS backend is disabled')
+        elif not taskflow_proj.found()
+            error('GDS/GDS_MT plugin requested but Taskflow dependency not found')
         else
-            error('GDS plugin requested but CUDA dependency not found')
+            error('GDS/GDS_MT plugin requested but CUDA dependency not found')
         endif
-    elif not disable_gds_backend and cuda_dep.found()
+    elif not disable_gds_backend and cuda_dep.found() and taskflow_proj.found()
         subdir('cuda_gds')
     endif
 endif
 
-if enabled_plugins.get('GDS_MT')
-    if (disable_gds_backend or not cuda_dep.found() or not taskflow_proj.found()) and is_explicit_enable
-        if disable_gds_backend
-            error('GDS_MT plugin requested but GDS backend is disabled')
-        elif not cuda_dep.found()
-            error('GDS_MT plugin requested but CUDA dependency not found')
+# The AIS (AMD Infinity Storage) plugin mirrors the cuda_gds layout: one plugin
+# directory with an abstract hipFile engine, exposed as a single "AIS" backend
+# whose "mode" parameter selects the submission strategy.
+disable_rocm_ais_backend = get_option('disable_rocm_ais_backend')
+if enabled_plugins.get('AIS')
+    if (disable_rocm_ais_backend or not rocm_dep.found()) and is_explicit_enable
+        if disable_rocm_ais_backend
+            error('AIS plugin requested but AIS backend is disabled (-Ddisable_rocm_ais_backend=true)')
         else
-            error('GDS_MT plugin requested but Taskflow dependency not found')
+            error('AIS plugin requested but HIP dependency not found')
         endif
-    elif not disable_gds_backend and cuda_dep.found() and taskflow_proj.found()
-        subdir('gds_mt')
+    elif not disable_rocm_ais_backend and rocm_dep.found()
+        subdir('rocm_ais')
     endif
 endif
 
@@ -102,20 +158,9 @@ if enabled_plugins.get('HF3FS')
     endif
 endif
 
-infinia_lib_path = get_option('infinia_path') + '/lib'
-infinia_lib_file = 'red_client'
-infinia_lib_found = cc.find_library(infinia_lib_file, dirs: [infinia_lib_path], required: false)
-disable_infinia_backend = get_option('disable_infinia_backend')
 if enabled_plugins.get('INFINIA')
-    if (disable_infinia_backend or not infinia_lib_found.found()) and is_explicit_enable
-        if disable_infinia_backend
-            error('INFINIA plugin requested but Infinia backend is disabled')
-        else
-            error('INFINIA plugin requested but red_client library not found')
-        endif
-    elif not disable_infinia_backend and infinia_lib_found.found()
-        subdir('infinia')
-    endif
+    # Leave the Library and Header files check inside the subdir
+    subdir('infinia')
 endif
 
 gusli_lib_file = 'gusli_clnt'
@@ -133,11 +178,18 @@ if enabled_plugins.get('GPUNETIO')
         if not cuda_dep.found()
             error('GPUNETIO plugin requested but CUDA dependency not found')
         else
-            error('GPUNETIO plugin requested but doca-gpunetio dependency not found')
+            error('GPUNETIO plugin requested but doca-gpunetio >= 3.5 not found')
         endif
     elif cuda_dep.found() and doca_gpunetio_dep.found()
         subdir('gpunetio')
     endif
+endif
+
+if enabled_plugins.get('DOCA_MEMOS')
+    # Always entered so doca_memos_backend_sources is defined for the unit
+    # tests; the plugin meson.build short-circuits internally when the DOCA
+    # dependencies are missing.
+    subdir('doca_memos')
 endif
 
 subdir('telemetry')

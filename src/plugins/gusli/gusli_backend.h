@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -26,21 +26,6 @@ class nixlGusliEngine : public nixlBackendEngine {
 public:
     nixlGusliEngine(const nixlBackendInitParams *init_params);
     ~nixlGusliEngine() = default;
-
-    bool
-    supportsNotif() const override {
-        return false;
-    }
-
-    bool
-    supportsRemote() const override {
-        return false;
-    }
-
-    bool
-    supportsLocal(void) const override {
-        return true;
-    }
 
     nixl_mem_list_t
     getSupportedMems(void) const override {
@@ -95,6 +80,11 @@ public:
 
 private:
     std::unique_ptr<gusli::global_clnt_context> lib_;
+    // Backing storage for gusli::init_params const char* fields, which must
+    // outlive lib_ construction.
+    std::string client_name_;
+    std::string config_file_;
+    bool try_use_uring_ = false;
 
     void
     parseInitParams(const nixlBackendInitParams *nixl_init,

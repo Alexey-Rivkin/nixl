@@ -51,8 +51,11 @@ struct xferBenchAsioIncoming {
 
 class xferBenchAsioRT : public xferBenchRT {
 public:
-    xferBenchAsioRT(const std::string &ip, const std::uint16_t port)
-        : endpoint_(asio::ip::address::from_string(ip), asio::ip::port_type(port)),
+    xferBenchAsioRT(const std::string &ip,
+                    const std::uint16_t port,
+                    const std::chrono::seconds recv_timeout = std::chrono::seconds(15))
+        : recvTimeout_(recv_timeout),
+          endpoint_(asio::ip::make_address(ip), asio::ip::port_type(port)),
           timer_(context_, asio::chrono::seconds(25)),
           acceptor_(attemptAcceptor()),
           thread_(&xferBenchAsioRT::main, this) {
@@ -137,9 +140,9 @@ public:
     }
 
     int
-    barrier(const std::string &barrier_id) override {
+    barrier(const std::string &barrier_id, const bool finishing) override {
         const std::string barrier_name = barrier_id + "/" + std::to_string(++barrier_);
-        postSend(asio_msg_type_t::BARRIER, barrier_name.data(), barrier_name.size());
+        postSend(asio_msg_type_t::BARRIER, barrier_name.data(), barrier_name.size(), finishing);
         recvWait(asio_msg_type_t::BARRIER,
                  [&](const std::string &data) { return data == barrier_name; });
         return 0;
@@ -214,7 +217,10 @@ private:
     }
 
     void
-    postSend(const asio_msg_type_t type, const void *data, const std::size_t size) {
+    postSend(const asio_msg_type_t type,
+             const void *data,
+             const std::size_t size,
+             const bool finishing = false) {
         if (size > sizeMask_) {
             throw std::runtime_error("Runtime message size " + std::to_string(size) +
                                      " exceeds 16MB-1 limit");
@@ -230,6 +236,7 @@ private:
             if (exception_) {
                 std::rethrow_exception(exception_);
             }
+            finishing_ = finishing;
         }
         asio::post(context_, [this, buffer]() {
             const bool was_empty = outgoing_.empty();
@@ -282,13 +289,18 @@ private:
                              if (ec.value()) {
                                  throw std::runtime_error("ASIO Read data failed: " + ec.message());
                              }
+                             bool finishing = false;
+
                              // Lock scope
                              {
                                  const std::unique_lock lock(mutex_);
                                  incoming_.emplace_back(temp_);
                                  cond_.notify_one();
+                                 finishing = finishing_;
                              }
-                             recvHead();
+                             if (!finishing) {
+                                 recvHead();
+                             }
                          });
     }
 
@@ -303,7 +315,7 @@ private:
         // We don't care about scanning the whole list every time because
         // the list is expected to be very small and not checked frequently.
 
-        if (!cond_.wait_for(lock, std::chrono::seconds(15), [&]() {
+        if (!cond_.wait_for(lock, recvTimeout_, [&]() {
                 if (exception_) {
                     return true;
                 }
@@ -315,7 +327,9 @@ private:
                 }
                 return false;
             })) {
-            throw std::runtime_error("ASIO Receive timeout");
+            throw std::runtime_error("ASIO Receive timeout after " +
+                                     std::to_string(recvTimeout_.count()) +
+                                     " s (--asio_recv_timeout_s)");
         }
 
         if (exception_) {
@@ -323,6 +337,7 @@ private:
         }
     }
 
+    const std::chrono::seconds recvTimeout_; // For each wait on the other instance
     const asio::ip::tcp::endpoint endpoint_;
 
     std::atomic<unsigned> barrier_{0};
@@ -332,6 +347,7 @@ private:
     std::list<xferBenchAsioIncoming> incoming_;
     std::exception_ptr exception_;
 
+    bool finishing_ = false;
     std::uint32_t head_;
     xferBenchAsioIncoming temp_;
     std::list<std::string> outgoing_;

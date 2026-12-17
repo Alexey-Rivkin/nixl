@@ -20,6 +20,7 @@
 #include "runtime/etcd/etcd_rt.h"
 #include "utils/utils.h"
 
+#include <chrono>
 #include <unistd.h>
 
 // Null runtime for storage backends that don't need ETCD
@@ -64,7 +65,7 @@ public:
     }
 
     virtual int
-    barrier(const std::string &barrier_id) override {
+    barrier(const std::string &barrier_id, const bool finishing) override {
         return 0;
     }
 };
@@ -95,8 +96,12 @@ createRT(std::atomic<int> *terminate) {
 
 #if HAVE_ETCD
     if (XFERBENCH_RT_ETCD == xferBenchConfig::runtime_type) {
-        xferBenchEtcdRT *etcd_rt = new xferBenchEtcdRT(
-            xferBenchConfig::benchmark_group, xferBenchConfig::etcd_endpoints, total, terminate);
+        xferBenchEtcdRT *etcd_rt =
+            new xferBenchEtcdRT(xferBenchConfig::benchmark_group,
+                                xferBenchConfig::etcd_endpoints,
+                                total,
+                                terminate,
+                                std::chrono::milliseconds(xferBenchConfig::etcd_barrier_poll_ms));
         if (etcd_rt->setup() != 0) {
             std::cerr << "Failed to setup ETCD runtime" << std::endl;
             delete etcd_rt;
@@ -112,7 +117,9 @@ createRT(std::atomic<int> *terminate) {
                       << std::endl;
             exit(EXIT_FAILURE);
         }
-        return new xferBenchAsioRT(xferBenchConfig::asio_address, xferBenchConfig::asio_port);
+        return new xferBenchAsioRT(xferBenchConfig::asio_address,
+                                   xferBenchConfig::asio_port,
+                                   std::chrono::seconds(xferBenchConfig::asio_recv_timeout_s));
     }
 
     std::cerr << "Invalid runtime: " << xferBenchConfig::runtime_type << std::endl;
@@ -122,8 +129,8 @@ createRT(std::atomic<int> *terminate) {
 } // namespace
 
 int
-xferBenchWorker::synchronize() {
-    if (rt->barrier("sync") != 0) {
+xferBenchWorker::synchronize(const bool finishing) {
+    if (rt->barrier("sync", finishing) != 0) {
         std::cerr << "Failed to synchronize" << std::endl;
         // Best-effort cleanup of non-leased etcd keys (e.g. the "size" key)
         // so they don't poison subsequent runs in the same benchmark_group.

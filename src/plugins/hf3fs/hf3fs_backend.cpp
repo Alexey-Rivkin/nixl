@@ -34,8 +34,11 @@
 
 long nixlHf3fsEngine::page_size = sysconf(_SC_PAGESIZE);
 
+// File operations - target is the distributed FS
+// So no requirements to connect to target.
+// Just treat it locally.
 nixlHf3fsEngine::nixlHf3fsEngine(const nixlBackendInitParams *init_params)
-    : nixlBackendEngine(init_params),
+    : nixlBackendEngine(init_params, nixl_backend_capability_t::LOCAL),
       mem_config(NIXL_HF3FS_MEM_CONFIG_AUTO),
       iopool_size(HF3FS_DEFAULT_IOPOOL_SIZE) {
     hf3fs_utils = new hf3fsUtil();
@@ -265,14 +268,14 @@ void nixlHf3fsEngine::cleanupIOList(nixlHf3fsBackendReqH *handle) const
 void nixlHf3fsEngine::cleanupIOThread(nixlHf3fsBackendReqH *handle) const
 {
     if (handle->io_status.thread != nullptr) {
-        handle->io_status.stop_thread = true;
+        handle->io_status.stop_thread.store(true, std::memory_order_relaxed);
         handle->io_status.thread->join();
 
         delete handle->io_status.thread;
         handle->io_status.thread = nullptr;
         handle->io_status.error_status = NIXL_SUCCESS;
         handle->io_status.error_message = "";
-        handle->io_status.stop_thread = false;
+        handle->io_status.stop_thread.store(false, std::memory_order_relaxed);
     }
 }
 
@@ -357,14 +360,6 @@ nixl_status_t nixlHf3fsEngine::prepXfer (const nixl_xfer_op_t &operation,
                 nixl_mesg = "Error: Failed to create IOV";
                 goto cleanup_handle;
             }
-
-            // For WRITE operations, copy data from source buffer to IOV buffer
-            // For READ operations, we don't need to copy data now - we'll copy after read completes
-            // TODO: Should the data copy in postXfer? User could still modify the data after
-            // prepXfer
-            if (!is_read) {
-                memcpy(io->iov.base, addr, size);
-            }
         }
         // Store original memory address for later use during READ operations
         io->addr = addr;
@@ -401,12 +396,18 @@ nixl_status_t nixlHf3fsEngine::postXfer (const nixl_xfer_op_t &operation,
         HF3FS_LOG_RETURN(NIXL_ERR_INVALID_PARAM, "Error: empty io list");
     }
 
-    if (UINT_MAX - hf3fs_handle->num_ios < hf3fs_handle->io_list.size()) {
+    if (UINT_MAX - hf3fs_handle->submitted_ios.load(std::memory_order_relaxed) <
+        hf3fs_handle->io_list.size()) {
         HF3FS_LOG_RETURN(NIXL_ERR_NOT_ALLOWED, "Error: more than UINT_MAX ios");
     }
     for (auto it = hf3fs_handle->io_list.begin(); it != hf3fs_handle->io_list.end(); ++it) {
         nixlHf3fsIO* io = *it;
         void *addr = (io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) ? io->iov.base : io->addr;
+
+        // A request can be posted more than once, so copy WRITE data on every post.
+        if (!io->is_read && io->mem_type == NIXL_HF3FS_MEM_TYPE_DRAM) {
+            memcpy(io->iov.base, io->addr, io->size);
+        }
 
         status = hf3fs_utils->prepIO(
             &hf3fs_handle->ior, &io->iov, addr, io->offset, io->size, io->fd, io->is_read, io);
@@ -420,6 +421,8 @@ nixl_status_t nixlHf3fsEngine::postXfer (const nixl_xfer_op_t &operation,
         HF3FS_LOG_RETURN(status, "Error: Failed to post IOR");
     }
 
+    hf3fs_handle->submitted_ios.fetch_add(hf3fs_handle->io_list.size(), std::memory_order_relaxed);
+
     // postXfer may be called multiple times, so we need to check if the thread is already running
     if (hf3fs_handle->io_status.thread == nullptr) {
         hf3fs_handle->io_status.thread = new std::thread(waitForIOsThread, hf3fs_handle,
@@ -428,8 +431,6 @@ nixl_status_t nixlHf3fsEngine::postXfer (const nixl_xfer_op_t &operation,
             HF3FS_LOG_RETURN(NIXL_ERR_BACKEND, "Error: Failed to create io thread");
         }
     }
-
-    hf3fs_handle->num_ios += hf3fs_handle->io_list.size();
 
     return NIXL_IN_PROG;
 }
@@ -441,9 +442,13 @@ void nixlHf3fsEngine::waitForIOsThread(void* handle, void *utils)
     nixlH3fsThreadStatus* io_status = &hf3fs_handle->io_status;
     hf3fs_cqe* cqes = new hf3fs_cqe[NUM_CQES];
 
-    while (!io_status->stop_thread && io_status->error_status == NIXL_SUCCESS) {
+    while (!io_status->stop_thread.load(std::memory_order_relaxed) &&
+           (io_status->error_status == NIXL_SUCCESS)) {
         // Check if we've processed all IOs
-        if (hf3fs_handle->completed_ios >= hf3fs_handle->num_ios) {
+        // Dual loads without joint locking is ok here because only this thread
+        // modifies completed_ios.
+        if (hf3fs_handle->completed_ios.load(std::memory_order_relaxed) >=
+            hf3fs_handle->submitted_ios.load(std::memory_order_relaxed)) {
             // User may call postXfer multiple times, so we could not exit yet,
             // so we must wait for stop condition
             sched_yield();
@@ -463,17 +468,19 @@ void nixlHf3fsEngine::waitForIOsThread(void* handle, void *utils)
         nixl_status_t status = hf3fs_utils->waitForIOs(&hf3fs_handle->ior, cqes, NUM_CQES, 1, &ts,
                                                        &num_completed);
         if (status != NIXL_SUCCESS) {
-            io_status->error_status = status;
+            // Write error message before "publishing" it to the other thread.
             io_status->error_message = "Error: Failed to wait for IOs";
+            io_status->error_status.store(status, std::memory_order_release);
             break;
         }
 
         if (num_completed > 0) {
             for (int i = 0; i < num_completed; i++) {
                 if (cqes[i].result < 0) {
-                    io_status->error_status = NIXL_ERR_BACKEND;
+                    // Write error message before "publishing" it to the other thread.
                     io_status->error_message = absl::StrFormat(
                         "Error: I/O operation completed with error: %d", cqes[i].result);
+                    io_status->error_status.store(NIXL_ERR_BACKEND, std::memory_order_release);
                     break;
                 }
 
@@ -482,7 +489,7 @@ void nixlHf3fsEngine::waitForIOsThread(void* handle, void *utils)
                     memcpy(io->addr, io->iov.base, io->size);
                 }
 
-                hf3fs_handle->completed_ios++;
+                hf3fs_handle->completed_ios.fetch_add(1, std::memory_order_relaxed);
             }
         }
     }
@@ -498,25 +505,26 @@ nixl_status_t nixlHf3fsEngine::checkXfer(nixlBackendReqH* handle) const
 
     nixlHf3fsBackendReqH *hf3fs_handle = (nixlHf3fsBackendReqH *) handle;
 
-    // Check if IOR is initialized
-    if (&hf3fs_handle->ior == nullptr) {
-        HF3FS_LOG_RETURN(NIXL_ERR_INVALID_PARAM,
-            "Error: IOR is not initialized in checkXfer");
-    }
-
     if (hf3fs_handle->io_status.thread == nullptr) {
         HF3FS_LOG_RETURN(NIXL_ERR_INVALID_PARAM,
             "Error: io thread is not initialized in checkXfer");
     }
 
-    if (hf3fs_handle->io_status.error_status != NIXL_SUCCESS) {
-        nixl_status_t error_status = hf3fs_handle->io_status.error_status;
-        std::string error_message = hf3fs_handle->io_status.error_message;
+    // The following is thread safe under the currently valid assumptions that
+    // - error_message is written before error_status is updated, and
+    // - error_status and error_message are not changed after the first error.
+    const nixl_status_t error_status =
+        hf3fs_handle->io_status.error_status.load(std::memory_order_acquire);
+    if (error_status != NIXL_SUCCESS) {
+        const std::string error_message = hf3fs_handle->io_status.error_message;
         cleanupIOThread(hf3fs_handle);
         HF3FS_LOG_RETURN(error_status, error_message);
     }
 
-    if (hf3fs_handle->completed_ios < hf3fs_handle->num_ios) {
+    // Dual loads without joing locking is ok here because Agent-level locking does
+    // not allow submitted_ios to change via postXfer() concurrently to this function.
+    if (hf3fs_handle->completed_ios.load(std::memory_order_relaxed) <
+        hf3fs_handle->submitted_ios.load(std::memory_order_relaxed)) {
         return NIXL_IN_PROG;
     }
 
@@ -544,13 +552,8 @@ nixlHf3fsEngine::~nixlHf3fsEngine() {
 nixl_status_t
 nixlHf3fsEngine::queryMem(const nixl_reg_dlist_t &descs,
                           std::vector<nixl_query_resp_t> &resp) const {
-    // Extract metadata from descriptors which are file names
-    // Different plugins might customize parsing of metaInfo to get the file names
-    std::vector<nixl_blob_t> metadata(descs.descCount());
-    for (int i = 0; i < descs.descCount(); ++i)
-        metadata[i] = descs[i].metaInfo;
-
-    return nixl::queryFileInfoList(metadata, resp);
+    resp = nixl::queryFileInfoFromDescList(descs);
+    return NIXL_SUCCESS;
 }
 
 nixlHf3fsDramZCMetadata::nixlHf3fsDramZCMetadata(uint8_t *addr, size_t len, hf3fsUtil &utils)
@@ -582,14 +585,27 @@ nixlHf3fsDramZCMetadata::nixlHf3fsDramZCMetadata(uint8_t *addr, size_t len, hf3f
      * without the pwrite here the memory will be all 0s after mmap.
      *
      * TODO: Is it a valid operation to write to the shared memory fd?
+     *
+     * Linux moves at most 0x7ffff000 bytes per write call, so a single pwrite
+     * cannot copy a region of 2 GiB or more. Loop until the whole region is copied.
      */
-    ssize_t written = pwrite(shm_fd, addr, len, 0);
-    if (written < 0 || written != (ssize_t)len) {
-        NIXL_PERROR << "Failed to write to shared memory";
-        close(shm_fd);
-        shm_unlink(shm_name.c_str());
-        throw nixlHf3fsShmException("Failed to write to shared memory: " +
-                                    std::string(strerror(errno)));
+    size_t written = 0;
+    while (written < len) {
+        ssize_t ret = pwrite(shm_fd, addr + written, len - written, static_cast<off_t>(written));
+        if (ret < 0 && errno == EINTR) {
+            continue;
+        }
+        if (ret <= 0) {
+            if (ret == 0) {
+                errno = EIO;
+            }
+            NIXL_PERROR << "Failed to write to shared memory";
+            close(shm_fd);
+            shm_unlink(shm_name.c_str());
+            throw nixlHf3fsShmException("Failed to write to shared memory: " +
+                                        std::string(strerror(errno)));
+        }
+        written += static_cast<size_t>(ret);
     }
 
     mapped_addr = mmap(addr, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, shm_fd, 0);

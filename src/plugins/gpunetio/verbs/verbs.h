@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -25,6 +25,7 @@
 #include <sys/types.h>
 #include <thread>
 #include <vector>
+#include <stdexcept>
 
 #include <infiniband/verbs.h>
 #include <infiniband/mlx5dv.h>
@@ -47,6 +48,11 @@
 #include "common/nixl_log.h"
 
 namespace nixl::doca::verbs {
+class teardown_error : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class cq {
 public:
     cq(doca_gpu *gpu_dev,
@@ -55,6 +61,9 @@ public:
        doca_verbs_pd *verbs_pd,
        uint16_t ncqe);
     ~cq();
+
+    bool
+    close() noexcept;
 
     [[nodiscard]] doca_verbs_cq *
     get_cq() const {
@@ -65,21 +74,21 @@ private:
     [[nodiscard]] doca_verbs_cq *
     createCq();
 
-    void
-    destroyCq();
+    bool
+    destroyCq() noexcept;
 
     doca_gpu *gpu_dev;
     doca_dev *dev;
     doca_verbs_context *verbs_ctx;
     doca_verbs_pd *verbs_pd;
-    doca_uar *external_uar;
+    doca_uar *external_uar = nullptr;
     uint16_t ncqe;
 
-    doca_verbs_cq *cq_verbs;
-    void *cq_umem_gpu_ptr;
-    doca_umem *cq_umem;
-    void *cq_umem_dbr_gpu_ptr;
-    doca_umem *cq_umem_dbr;
+    doca_verbs_cq *cq_verbs = nullptr;
+    void *cq_umem_gpu_ptr = nullptr;
+    doca_umem *cq_umem = nullptr;
+    void *cq_umem_dbr_gpu_ptr = nullptr;
+    doca_umem *cq_umem_dbr = nullptr;
 };
 
 class qp {
@@ -93,6 +102,13 @@ public:
        doca_gpu_dev_verbs_nic_handler nic_handler);
 
     ~qp();
+
+    /**
+     * @brief Unexport the GPU QP and release its backing resources.
+     * @return true when teardown completed; false when resources must remain alive.
+     */
+    bool
+    close() noexcept;
 
     [[nodiscard]] doca_verbs_qp *
     get_qp() const {
@@ -113,8 +129,8 @@ private:
     [[nodiscard]] doca_verbs_qp *
     createQp();
 
-    void
-    destroyQp();
+    bool
+    destroyQp() noexcept;
 
     doca_gpu *gpu_dev;
     doca_dev *dev;
@@ -124,14 +140,14 @@ private:
     uint16_t rq_nwqe;
     doca_gpu_dev_verbs_nic_handler nic_handler;
 
-    doca_verbs_qp *qp_verbs;
-    void *qp_umem_gpu_ptr;
-    doca_umem *qp_umem;
-    void *qp_umem_dbr_gpu_ptr;
-    doca_umem *qp_umem_dbr;
-    doca_uar *external_uar;
-    doca_gpu_verbs_qp *qp_gverbs;
-    doca_gpu_dev_verbs_qp *qp_gdev_verbs;
+    doca_verbs_qp *qp_verbs = nullptr;
+    void *qp_umem_gpu_ptr = nullptr;
+    doca_umem *qp_umem = nullptr;
+    void *qp_umem_dbr_gpu_ptr = nullptr;
+    doca_umem *qp_umem_dbr = nullptr;
+    doca_uar *external_uar = nullptr;
+    doca_gpu_verbs_qp *qp_gverbs = nullptr;
+    doca_gpu_dev_verbs_qp *qp_gdev_verbs = nullptr;
 
     std::unique_ptr<nixl::doca::verbs::cq> cq_rq;
     std::unique_ptr<nixl::doca::verbs::cq> cq_sq;
@@ -139,7 +155,12 @@ private:
 
 class mr {
 public:
-    mr(doca_gpu *gpu_dev, void *addr, uint32_t elem_num, size_t elem_size, struct ibv_pd *pd);
+    mr(doca_gpu *gpu_dev,
+       void *addr,
+       uint32_t elem_num,
+       size_t elem_size,
+       struct ibv_pd *pd,
+       bool use_dmabuf);
     mr(void *addr, size_t tot_size, uint32_t rkey);
     ~mr();
 
@@ -179,7 +200,7 @@ private:
     uint32_t lkey;
     uint32_t rkey;
     bool remote;
-    int dmabuf_fd;
+    int dmabuf_fd = -1;
 };
 
 } // namespace nixl::doca::verbs

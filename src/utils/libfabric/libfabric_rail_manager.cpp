@@ -23,19 +23,10 @@
 #include "serdes/serdes.h"
 #include <sstream>
 #include <algorithm>
+#include <cctype>
 #include <numaif.h>
 
 #include <numa.h>
-
-// Forward declaration for LibfabricUtils namespace
-namespace LibfabricUtils {
-uint16_t
-getNextXferId();
-uint8_t
-getNextSeqId();
-void
-resetSeqId();
-} // namespace LibfabricUtils
 
 // Static round-robin counter for rail selection
 static std::atomic<size_t> round_robin_counter{0};
@@ -192,20 +183,24 @@ private:
     buildNumaDistanceMap();
 };
 
-nixlLibfabricRailManager::nixlLibfabricRailManager(size_t striping_threshold)
+nixlLibfabricRailManager::nixlLibfabricRailManager(size_t striping_threshold,
+                                                   const nixl_b_params_t &custom_params)
     : striping_threshold_(striping_threshold),
       runtime_(FI_HMEM_CUDA) {
     NIXL_DEBUG << "Creating rail manager with striping threshold: " << striping_threshold_
                << " bytes";
 
     // Initialize topology system
-    topology = std::make_unique<nixlLibfabricTopology>();
+    topology = std::make_unique<nixlLibfabricTopology>(custom_params);
 
     // Determine system runtime type once at initialization
     if (topology->getNumNvidiaAccel() > 0) {
         runtime_ = FI_HMEM_CUDA;
         NIXL_INFO << "System runtime: CUDA for " << topology->getNumNvidiaAccel()
                   << " NVIDIA GPU(s)";
+    } else if (topology->getNumAmdAccel() > 0) {
+        runtime_ = FI_HMEM_ROCR;
+        NIXL_INFO << "System runtime: ROCr for " << topology->getNumAmdAccel() << " AMD GPU(s)";
     } else if (topology->getNumAwsAccel() > 0) {
         runtime_ = FI_HMEM_NEURON;
         NIXL_INFO << "System runtime: NEURON for " << topology->getNumAwsAccel()
@@ -238,6 +233,39 @@ nixlLibfabricRailManager::~nixlLibfabricRailManager() {
 
 nixl_status_t
 nixlLibfabricRailManager::init(const nixl_b_params_t &custom_params) {
+    // get the CUDA dmabuf mapping type for VRAM_SEG registrations from configuration or
+    // environment variable, and convert it to the mapping mode used during registration
+    // NOTE: corresponding env var is NIXL_LIBFABRIC_DMABUF_MAPPING, and it overrides the
+    // value passed in the custom parameter map (see DmabufMappingMode for the modes)
+    std::string dmabuf_mapping = "auto";
+    LibfabricUtils::getCustomStringParam(custom_params, "dmabuf_mapping", dmabuf_mapping);
+    std::transform(dmabuf_mapping.begin(),
+                   dmabuf_mapping.end(),
+                   dmabuf_mapping.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    if (dmabuf_mapping == "auto") {
+        dmabuf_mapping_mode_ = DmabufMappingMode::Auto;
+    } else if (dmabuf_mapping == "pcie") {
+        dmabuf_mapping_mode_ = DmabufMappingMode::ForcePcie;
+    } else if (dmabuf_mapping == "default") {
+        dmabuf_mapping_mode_ = DmabufMappingMode::ForceDefault;
+    } else if (dmabuf_mapping == "off") {
+        dmabuf_mapping_mode_ = DmabufMappingMode::Off;
+    } else {
+        NIXL_WARN << "Unknown dmabuf_mapping value \"" << dmabuf_mapping
+                  << "\"; expected auto|pcie|default|off. Falling back to auto.";
+        dmabuf_mapping_mode_ = DmabufMappingMode::Auto;
+    }
+    NIXL_INFO << "CUDA dmabuf mapping mode: " << dmabuf_mapping;
+
+    // the mapping mode is now final, so the per-rail virtual-address decision is too
+    updateAutoRegistersCudaByVa();
+
+    // the value given to the constructor stays in effect when striping_threshold is absent or
+    // malformed
+    LibfabricUtils::getCustomIntParam(custom_params, "striping_threshold", striping_threshold_);
+    NIXL_INFO << "Striping threshold: " << striping_threshold_ << " bytes";
+
     // load from config or compute bandwidth limit per NUMA node
     // then from that deduce rail count limit
     // finally choose appropriate rail selection policy:
@@ -351,7 +379,7 @@ nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_device
 
         for (size_t i = 0; i < num_rails_; ++i) {
             rails_.emplace_back(std::make_unique<nixlLibfabricRail>(
-                efa_devices[i], provider_name, static_cast<uint16_t>(i)));
+                efa_devices[i], provider_name, static_cast<uint16_t>(i), runtime_));
 
             // Initialize EFA device mapping
             efa_device_to_rail_map[efa_devices[i]] = i;
@@ -364,12 +392,25 @@ nixlLibfabricRailManager::createRails(const std::vector<std::string> &efa_device
         NIXL_ERROR << "Failed to create rails: " << e.what();
         return NIXL_ERR_BACKEND;
     }
-    return NIXL_SUCCESS;
-}
 
-bool
-nixlLibfabricRailManager::shouldUseStriping(size_t transfer_size) const {
-    return transfer_size >= striping_threshold_;
+    // The libfabric loaded at run time, not the headers NIXL was built against, decides
+    const uint32_t libfabric_version = fi_version();
+    efa_bounds_gdrcopy_from_hmem_ = LibfabricUtils::efaBoundsGdrcopyFromHmem(libfabric_version);
+    const size_t host_copy_rails =
+        std::count_if(rails_.begin(), rails_.end(), [](const auto &rail) {
+            return rail->copiesCudaThroughHost();
+        });
+    if (host_copy_rails > 0) {
+        NIXL_INFO << host_copy_rails << " of " << rails_.size()
+                  << " rail(s) copy CUDA memory through host bounce buffers; libfabric "
+                  << FI_MAJOR(libfabric_version) << "." << FI_MINOR(libfabric_version) << " "
+                  << (efa_bounds_gdrcopy_from_hmem_ ? "bounds" : "does not bound")
+                  << " GDRCopy copies out of device memory (2.8 and later do), so Auto "
+                  << (efa_bounds_gdrcopy_from_hmem_ ?
+                          "registers their CUDA memory by virtual address" :
+                          "keeps the dmabuf choice the topology makes");
+    }
+    return NIXL_SUCCESS;
 }
 
 size_t
@@ -389,13 +430,15 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
     const std::vector<uint64_t> &remote_keys,
     const std::vector<size_t> &remote_selected_endpoints,
     const std::unordered_map<size_t, std::vector<fi_addr_t>> &dest_addrs,
-    uint16_t agent_idx,
     uint16_t xfer_id,
-    std::function<void()> completion_callback,
+    std::function<void(nixl_status_t)> completion_callback,
     size_t &submitted_count_out,
     int desc_idx,
-    int desc_count,
-    size_t base_offset) {
+    size_t base_offset,
+    bool apply_fi_more,
+    int device_id,
+    bool is_cuda_vram,
+    nixlLibfabricWriteBatch *write_batch) {
     // Initialize output parameter
     submitted_count_out = 0;
 
@@ -405,22 +448,22 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
     }
 
     // Determine striping strategy
-    bool use_striping = shouldUseStriping(transfer_size) && selected_rails.size() > 1;
+    bool use_striping = usesStriping(transfer_size, selected_rails.size());
     NIXL_DEBUG << "use_striping=" << use_striping;
     if (!use_striping) {
-        // WRITE: group 16 consecutive descs to same rail for FI_MORE batching.
-        // READ: per-descriptor round-robin (FI_MORE has no benefit for reads).
-        constexpr int FI_MORE_BATCH_SIZE = 16;
+        // WRITE: group NIXL_LIBFABRIC_FI_MORE_BATCH_SIZE consecutive descriptors on one rail
+        // for FI_MORE batching. READ: per-descriptor round-robin (FI_MORE has no benefit).
+        // apply_fi_more is precomputed by the caller, which leaves it false for the last post
+        // on each rail so that every rail's FI_MORE batch is flushed.
         const bool batch_write = (op_type == nixlLibfabricReq::WRITE);
-        const size_t rr_idx =
-            batch_write ? (base_offset + desc_idx / FI_MORE_BATCH_SIZE) : (base_offset + desc_idx);
-        const size_t rail_id = selected_rails[rr_idx % selected_rails.size()];
-        const size_t remote_ep_id =
-            remote_selected_endpoints[rr_idx % remote_selected_endpoints.size()];
-        const int pos_in_group = desc_idx % FI_MORE_BATCH_SIZE;
-        const bool is_last_in_group =
-            (pos_in_group == FI_MORE_BATCH_SIZE - 1) || (desc_idx == desc_count - 1);
-        const uint64_t fi_flags = (batch_write && !is_last_in_group) ? FI_MORE : 0;
+        const size_t rail_sel_idx =
+            railSelectionIndex(base_offset, desc_idx, batch_write, selected_rails.size());
+        const size_t rail_id = selected_rails[rail_sel_idx];
+        // The remote endpoint round-robins over its own count, which can differ from the
+        // local rail count.
+        const size_t remote_ep_id = remote_selected_endpoints[railSelectionIndex(
+            base_offset, desc_idx, batch_write, remote_selected_endpoints.size())];
+        const uint64_t fi_flags = (batch_write && apply_fi_more) ? FI_MORE : 0;
         NIXL_DEBUG << "rail " << rail_id << ", remote_ep_id " << remote_ep_id;
         // Allocate request
         nixlLibfabricReq *req = rails_[rail_id]->allocateDataRequest(op_type, xfer_id);
@@ -448,13 +491,55 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
         req->local_mr = local_mrs[rail_id];
         req->remote_key = remote_keys[remote_ep_id];
         req->rail_id = rail_id;
-        // Submit immediately
-        nixl_status_t status;
-        if (op_type == nixlLibfabricReq::WRITE) {
-            // Generate next SEQ_ID for this specific write operation
-            uint8_t seq_id = LibfabricUtils::getNextSeqId();
-            uint64_t imm_data =
-                NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, agent_idx, xfer_id, seq_id);
+        // Submit: either enqueue for PT, or post directly
+        nixl_status_t status = NIXL_SUCCESS;
+        if (rails_[rail_id]->isProgressThreadEnabled()) {
+            // PT-owns-endpoint: enqueue for progress thread to post
+            deferTransferRequest(op_type,
+                                 xfer_id,
+                                 fi_flags,
+                                 dest_addrs.at(rail_id)[remote_ep_id],
+                                 device_id,
+                                 is_cuda_vram,
+                                 rail_id,
+                                 req);
+            status = NIXL_SUCCESS;
+        } else if (op_type == nixlLibfabricReq::WRITE) {
+            // Direct post (PT OFF path)
+            uint64_t imm_data = NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id);
+            if (write_batch) {
+                // Batched post: everything above (request pool) runs now, and the
+                // fi_writemsg calls of the FI_MORE group follow back to back under one lock.
+                size_t posted = 0;
+                if (write_batch->count > 0 &&
+                    (write_batch->rail_id != rail_id ||
+                     write_batch->count == write_batch->writes.size())) {
+                    status = flushWriteBatch(*write_batch, posted);
+                    submitted_count_out = posted;
+                    if (status != NIXL_SUCCESS) {
+                        rails_[rail_id]->releaseRequest(req);
+                        return status;
+                    }
+                }
+                write_batch->rail_id = rail_id;
+                write_batch->writes[write_batch->count++] = {nixlLibfabricPostRequest::WRITE,
+                                                             req->local_addr,
+                                                             req->chunk_size,
+                                                             fi_mr_desc(req->local_mr),
+                                                             imm_data,
+                                                             dest_addrs.at(rail_id)[remote_ep_id],
+                                                             req->remote_addr,
+                                                             req->remote_key,
+                                                             req,
+                                                             fi_flags,
+                                                             device_id,
+                                                             is_cuda_vram};
+                if (!apply_fi_more) {
+                    status = flushWriteBatch(*write_batch, posted);
+                    submitted_count_out += posted;
+                }
+                return status;
+            }
             status = rails_[rail_id]->postWrite(req->local_addr,
                                                 req->chunk_size,
                                                 fi_mr_desc(req->local_mr),
@@ -500,7 +585,9 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
                 remote_selected_endpoints[i % remote_selected_endpoints.size()];
             NIXL_DEBUG << "rail " << rail_id << ", remote_ep_id=" << remote_ep_id;
             size_t current_chunk_size = chunk_size + (i == num_rails - 1 ? remainder : 0);
-            if (current_chunk_size == 0) break;
+            if (current_chunk_size == 0) {
+                break;
+            }
             // Allocate request
             nixlLibfabricReq *req = rails_[rail_id]->allocateDataRequest(op_type, xfer_id);
             if (!req) {
@@ -532,11 +619,19 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
             req->remote_key = remote_keys[remote_ep_id];
             req->rail_id = rail_id;
             nixl_status_t status;
-            if (op_type == nixlLibfabricReq::WRITE) {
-                // Generate next SEQ_ID for this specific transfer operation
-                uint8_t seq_id = LibfabricUtils::getNextSeqId();
-                uint64_t imm_data =
-                    NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, agent_idx, xfer_id, seq_id);
+            if (rails_[rail_id]->isProgressThreadEnabled()) {
+                // PT-owns-endpoint: enqueue for progress thread to post
+                deferTransferRequest(op_type,
+                                     xfer_id,
+                                     fi_flags,
+                                     dest_addrs.at(rail_id)[remote_ep_id],
+                                     device_id,
+                                     is_cuda_vram,
+                                     rail_id,
+                                     req);
+                status = NIXL_SUCCESS;
+            } else if (op_type == nixlLibfabricReq::WRITE) {
+                uint64_t imm_data = NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id);
                 status = rails_[rail_id]->postWrite(req->local_addr,
                                                     req->chunk_size,
                                                     fi_mr_desc(req->local_mr),
@@ -574,6 +669,62 @@ nixlLibfabricRailManager::prepareAndSubmitTransfer(
     NIXL_DEBUG << "Successfully submitted requests for " << transfer_size << " bytes";
 
     return NIXL_SUCCESS;
+}
+
+nixl_status_t
+nixlLibfabricRailManager::flushWriteBatch(nixlLibfabricWriteBatch &batch, size_t &posted_out) {
+    posted_out = 0;
+    if (batch.count == 0) {
+        return NIXL_SUCCESS;
+    }
+    const nixl_status_t status =
+        rails_[batch.rail_id]->postWriteBatch(batch.writes.data(), batch.count, posted_out);
+    if (status != NIXL_SUCCESS) {
+        NIXL_ERROR << "Batched write failed on rail " << batch.rail_id << " after " << posted_out
+                   << "/" << batch.count << " posts; releasing the rest";
+        for (size_t i = posted_out; i < batch.count; ++i) {
+            rails_[batch.rail_id]->releaseRequest(batch.writes[i].req);
+        }
+    }
+    batch.count = 0;
+    return status;
+}
+
+void
+nixlLibfabricRailManager::discardWriteBatch(nixlLibfabricWriteBatch &batch) {
+    for (size_t i = 0; i < batch.count; ++i) {
+        rails_[batch.rail_id]->releaseRequest(batch.writes[i].req);
+    }
+    batch.count = 0;
+}
+
+void
+nixlLibfabricRailManager::deferTransferRequest(nixlLibfabricReq::OpType op_type,
+                                               uint16_t xfer_id,
+                                               uint64_t fi_flags,
+                                               fi_addr_t dest_addr,
+                                               int device_id,
+                                               bool is_cuda_vram,
+                                               size_t rail_id,
+                                               nixlLibfabricReq *req) {
+    uint64_t imm_data = (op_type == nixlLibfabricReq::WRITE) ?
+        NIXL_MAKE_IMM_DATA(NIXL_LIBFABRIC_MSG_TRANSFER, xfer_id) :
+        0;
+    nixlLibfabricPostRequest pr{};
+    pr.type = (op_type == nixlLibfabricReq::WRITE) ? nixlLibfabricPostRequest::WRITE :
+                                                     nixlLibfabricPostRequest::READ;
+    pr.local_addr = req->local_addr;
+    pr.length = req->chunk_size;
+    pr.local_desc = fi_mr_desc(req->local_mr);
+    pr.immediate_data = imm_data;
+    pr.dest_addr = dest_addr;
+    pr.remote_addr = req->remote_addr;
+    pr.remote_key = req->remote_key;
+    pr.req = req;
+    pr.fi_flags = fi_flags;
+    pr.device_id = device_id;
+    pr.is_cuda_vram = is_cuda_vram;
+    rails_[rail_id]->enqueuePost(pr);
 }
 
 bool
@@ -746,6 +897,17 @@ nixlLibfabricRailManager::selectRailsForMemory(void *mem_addr,
     return {};
 }
 
+void
+nixlLibfabricRailManager::updateAutoRegistersCudaByVa() {
+    auto_registers_cuda_by_va_.assign(rails_.size(), false);
+    for (size_t i = 0; i < rails_.size(); ++i) {
+        auto_registers_cuda_by_va_[i] = LibfabricUtils::cudaAutoRegistersByVirtualAddress(
+            dmabuf_mapping_mode_ == DmabufMappingMode::Auto,
+            rails_[i]->copiesCudaThroughHost(),
+            efa_bounds_gdrcopy_from_hmem_);
+    }
+}
+
 nixl_status_t
 nixlLibfabricRailManager::registerMemory(void *buffer,
                                          size_t length,
@@ -775,6 +937,24 @@ nixlLibfabricRailManager::registerMemory(void *buffer,
         iface = topology->getMrAttrIface(device_id);
     }
 
+    // Dmabufs exported for this registration, indexed by mapping type
+    // [0]: platform default mapping, [1]: PCIe (BAR1) mapping
+    // The destructor closes both fds on every return from registerMemory, and the local
+    // scope keeps concurrent registrations separate
+    struct DmabufExports {
+        LibfabricUtils::CudaDmabufExport entries[2];
+        // Whether an export was tried for this mapping type. A failed export leaves its fd
+        // negative, so without this every later rail taking the same mapping type repeats the
+        // same failing call into the CUDA driver.
+        bool attempted[2] = {false, false};
+
+        ~DmabufExports() {
+            for (auto &entry : entries) {
+                LibfabricUtils::cudaDmabufExportClose(entry);
+            }
+        }
+    } dmabuf_exports;
+
     // Resize output vectors to match all rails
     mr_list_out.resize(rails_.size(), nullptr);
     key_list_out.clear();
@@ -802,9 +982,56 @@ nixlLibfabricRailManager::registerMemory(void *buffer,
 
         struct fid_mr *mr;
         uint64_t key;
+
+        // Export a dmabuf when this rail registers with one, which carries the mapping type
+        // into the registration; rails sharing a mapping type share one export, so a
+        // registration holds at most two
+        // In Auto, a rail that copies CUDA memory through host bounce buffers registers by
+        // virtual address where the provider bounds GDRCopy reads, keeping GDRCopy for copies
+        // into GPU memory (see cudaAutoRegistersByVirtualAddress)
+        const LibfabricUtils::CudaDmabufExport *dmabuf = nullptr;
+        if (dmabuf_mapping_mode_ != DmabufMappingMode::Off &&
+            rails_[rail_idx]->canRegisterWithDmabuf(mem_type, iface) &&
+            !auto_registers_cuda_by_va_[rail_idx] &&
+            LibfabricUtils::cudaDmabufExportSupported(device_id)) {
+            bool want_pcie_mapping = false;
+            switch (dmabuf_mapping_mode_) {
+            case DmabufMappingMode::ForcePcie:
+                want_pcie_mapping = true;
+                break;
+            case DmabufMappingMode::ForceDefault:
+                want_pcie_mapping = false;
+                break;
+            case DmabufMappingMode::Auto:
+                // Decide per device, since a platform can attach NICs on both routes to GPU
+                // memory (e.g. GB200)
+                want_pcie_mapping =
+                    topology->nicSharesPcieSwitchWithAccel(rails_[rail_idx]->device_name);
+                break;
+            case DmabufMappingMode::Off:
+                break;
+            }
+
+            const size_t slot = want_pcie_mapping ? 1 : 0;
+            if (!dmabuf_exports.attempted[slot]) {
+                dmabuf_exports.attempted[slot] = true;
+                LibfabricUtils::cudaDmabufExportRange(
+                    buffer, length, device_id, want_pcie_mapping, dmabuf_exports.entries[slot]);
+            }
+            // A PCIe mapping the platform refused leaves the export carrying the one window
+            // that platform offers, which is the window a virtual-address registration
+            // reaches anyway. Registering by virtual address instead keeps the GDRCopy
+            // mapping the EFA RDM provider skips for an FI_MR_DMABUF registration, so the
+            // dmabuf serves only the registrations whose mapping type it changes.
+            if (dmabuf_exports.entries[slot].fd >= 0 &&
+                want_pcie_mapping == dmabuf_exports.entries[slot].pcie_mapping) {
+                dmabuf = &dmabuf_exports.entries[slot];
+            }
+        }
+
         // Pass device_id parameter to individual rail's registerMemory calls
-        nixl_status_t status =
-            rails_[rail_idx]->registerMemory(buffer, length, mem_type, device_id, iface, &mr, &key);
+        nixl_status_t status = rails_[rail_idx]->registerMemory(
+            buffer, length, mem_type, device_id, iface, &mr, &key, dmabuf);
         if (status != NIXL_SUCCESS) {
             NIXL_ERROR << "Failed to register memory on rail " << rail_idx;
             // Cleanup already registered MRs
@@ -831,21 +1058,39 @@ nixlLibfabricRailManager::registerMemory(void *buffer,
                    << " (mr=" << static_cast<const void *>(mr) << ", key=" << key << ")";
     }
 
+    // Counted only once every rail registered, so the failure paths above have nothing to undo.
+    // deregisterMemory() removes it again.
+    if (tracksVramDevice(mem_type, device_id)) {
+        for (size_t rail_idx : selected_rails) {
+            rails_[rail_idx]->addVramDevice(device_id);
+        }
+    }
+
     NIXL_INFO << "Registered memory on " << selected_rails.size() << " rails, mem_type=" << mem_type
               << " device=" << device_id;
 
     return NIXL_SUCCESS;
 }
 
+bool
+nixlLibfabricRailManager::tracksVramDevice(nixl_mem_t mem_type, int device_id) const {
+    // CUDA VRAM only: the shm IPC copies that need the right device current are CUDA copies
+    return mem_type == VRAM_SEG && device_id >= 0 &&
+        topology->getMrAttrIface(device_id) == FI_HMEM_CUDA;
+}
+
 nixl_status_t
 nixlLibfabricRailManager::deregisterMemory(const std::vector<size_t> &selected_rails,
-                                           const std::vector<struct fid_mr *> &mr_list) {
+                                           const std::vector<struct fid_mr *> &mr_list,
+                                           nixl_mem_t mem_type,
+                                           int device_id) {
     if (selected_rails.empty() || mr_list.size() != rails_.size()) {
         NIXL_ERROR << "Invalid parameters";
         return NIXL_ERR_INVALID_PARAM;
     }
 
     nixl_status_t overall_status = NIXL_SUCCESS;
+    const bool vram_device = tracksVramDevice(mem_type, device_id);
 
     for (size_t i = 0; i < selected_rails.size(); ++i) {
         size_t rail_idx = selected_rails[i];
@@ -859,6 +1104,10 @@ nixlLibfabricRailManager::deregisterMemory(const std::vector<size_t> &selected_r
             nixl_status_t status = rails_[rail_idx]->deregisterMemory(mr_list[rail_idx]);
             if (status == NIXL_SUCCESS) {
                 decRailActive(rail_idx);
+                // Like the active refcount: a registration that failed to deregister stays counted
+                if (vram_device) {
+                    rails_[rail_idx]->removeVramDevice(device_id);
+                }
             } else {
                 NIXL_ERROR << "Failed to deregister memory on rail " << rail_idx;
                 overall_status = status;
@@ -874,6 +1123,7 @@ nixlLibfabricRailManager::deregisterMemory(const std::vector<size_t> &selected_r
 nixl_status_t
 nixlLibfabricRailManager::insertAllAddresses(
     const std::vector<std::array<char, LF_EP_NAME_MAX_LEN>> &endpoints,
+    uint32_t agent_idx,
     std::unordered_map<size_t, std::vector<fi_addr_t>> &fi_addrs_out,
     std::vector<char *> &ep_names_out) {
     auto &rails = rails_;
@@ -887,7 +1137,8 @@ nixlLibfabricRailManager::insertAllAddresses(
         fi_addrs_out[rail_id].reserve(endpoints.size());
         for (const auto &endpoint : endpoints) {
             fi_addr_t fi_addr;
-            nixl_status_t status = rails[rail_id]->insertAddress(endpoint.data(), &fi_addr);
+            nixl_status_t status =
+                rails[rail_id]->insertAddress(endpoint.data(), agent_idx, &fi_addr);
             if (status != NIXL_SUCCESS) {
                 NIXL_ERROR << "Failed for rail " << rail_id;
                 return status;
@@ -938,11 +1189,11 @@ nixlLibfabricRailManager::cleanupConnection(const std::vector<fi_addr_t> &fi_add
 }
 
 nixl_status_t
-nixlLibfabricRailManager::postControlMessage(ControlMessageType msg_type,
-                                             nixlLibfabricReq *req,
-                                             fi_addr_t dest_addr,
-                                             uint16_t agent_idx,
-                                             std::function<void()> completion_callback) {
+nixlLibfabricRailManager::postControlMessage(
+    ControlMessageType msg_type,
+    nixlLibfabricReq *req,
+    fi_addr_t dest_addr,
+    std::function<void(nixl_status_t)> completion_callback) {
     // Validation - use rail 0 for notifications
     if (rails_.empty()) {
         NIXL_ERROR << "No rails available";
@@ -959,15 +1210,19 @@ nixlLibfabricRailManager::postControlMessage(ControlMessageType msg_type,
     case ControlMessageType::NOTIFICATION:
         msg_type_value = NIXL_LIBFABRIC_MSG_NOTIFICTION;
         break;
+    case ControlMessageType::HANDSHAKE:
+        msg_type_value = NIXL_LIBFABRIC_MSG_HANDSHAKE;
+        break;
+    case ControlMessageType::XFER_ERROR:
+        msg_type_value = NIXL_LIBFABRIC_MSG_XFER_ERROR;
+        break;
     default:
         NIXL_ERROR << "Unknown message type";
         return NIXL_ERR_INVALID_PARAM;
     }
     size_t rail_id = 0; // Use rail 0 for notifications
     uint32_t xfer_id = req->xfer_id;
-    // For control messages, use SEQ_ID 0 since they don't need sequence tracking
-    // TODO: Add sequencing for connection establishment workflow.
-    uint64_t imm_data = NIXL_MAKE_IMM_DATA(msg_type_value, agent_idx, xfer_id, 0);
+    uint64_t imm_data = NIXL_MAKE_IMM_DATA(msg_type_value, xfer_id);
 
     // Set completion callback if provided
     if (completion_callback) {
@@ -975,8 +1230,8 @@ nixlLibfabricRailManager::postControlMessage(ControlMessageType msg_type,
         NIXL_DEBUG << "Set completion callback for control message request " << req->xfer_id;
     }
 
-    NIXL_DEBUG << "Sending control message type " << msg_type_value << " agent_idx=" << agent_idx
-               << " XFER_ID=" << xfer_id << " imm_data=" << imm_data << " on rail " << rail_id;
+    NIXL_DEBUG << "Sending control message type " << msg_type_value << " XFER_ID=" << xfer_id
+               << " imm_data=" << imm_data << " dest_addr=" << dest_addr << " on rail " << rail_id;
 
     // Use rail 0 for notifications
     nixl_status_t status = rails_[rail_id]->postSend(imm_data, dest_addr, req);
@@ -992,16 +1247,68 @@ nixlLibfabricRailManager::postControlMessage(ControlMessageType msg_type,
 }
 
 nixl_status_t
-nixlLibfabricRailManager::progressActiveRails() {
-    std::unordered_set<size_t> rails_to_process;
+nixlLibfabricRailManager::progressActiveRails(ProgressCudaDevice cuda_device) {
+    // Reused by every call on this thread, so progress stops allocating once the list has grown
+    // to the rail count. One per thread, because the progress thread and application threads
+    // can progress at the same time. Reuse is safe only because nothing a rail's progress runs
+    // calls back into this function, which would refill the list while it is iterated.
+    static thread_local std::vector<size_t> rails_to_process;
+    rails_to_process.clear();
 
     // Copy active rails under lock to avoid iterator invalidation
     {
         std::lock_guard<std::mutex> lock(active_rails_mutex_);
-        // Always progress rail 0 for notifications (SEND/RECV)
-        rails_to_process.insert(0);
+        // Always progress rail 0 for notifications (SEND/RECV), once
+        rails_to_process.push_back(0);
         for (const auto &[rail_id, refcount] : active_rails_) {
-            rails_to_process.insert(rail_id);
+            if (rail_id != 0) {
+                rails_to_process.push_back(rail_id);
+            }
+        }
+    }
+
+    // CQ progress on a rail can execute the CUDA IPC copies for RMA that a peer on the same host
+    // targets at our VRAM (libfabric shm peer provider). libfabric runs those copies in the
+    // calling thread's current CUDA context. If that is not the context of the VRAM's device,
+    // the driver cannot use the peer-to-peer path and the copies are an order of magnitude
+    // slower. The progress thread has no CUDA device of its own, and an application thread may
+    // have any device current, so make the right one current for the CQ progress.
+    bool per_rail_cuda_device = false;
+#ifdef HAVE_CUDA
+    // SetAndRestore: put the caller's CUDA context back on every return path, so progress driven
+    // from an application thread does not change the application's current device.
+    struct CudaCtxRestorer {
+        CUcontext saved = nullptr;
+        bool active = false;
+
+        ~CudaCtxRestorer() {
+            CUcontext current = nullptr;
+            if (active && cuCtxGetCurrent(&current) == CUDA_SUCCESS && current != saved) {
+                cuCtxSetCurrent(saved);
+            }
+        }
+    } ctx_restorer;
+#endif
+    for (size_t rail_id : rails_to_process) {
+        if (rail_id < rails_.size() && rails_[rail_id]->getVramDevice() >= 0) {
+            per_rail_cuda_device = true;
+            break;
+        }
+    }
+#ifdef HAVE_CUDA
+    if (per_rail_cuda_device && cuda_device == ProgressCudaDevice::SetAndRestore) {
+        ctx_restorer.active = (cuCtxGetCurrent(&ctx_restorer.saved) == CUDA_SUCCESS);
+        if (!ctx_restorer.active) {
+            per_rail_cuda_device = false; // cannot restore, so do not touch the context
+        }
+    }
+#endif
+    if (per_rail_cuda_device) {
+        // With the CUDA address workaround the engine tracks the single context that owns
+        // all registered VRAM. Prefer it over the device's primary context.
+        bool use_cuda_addr_wa = false;
+        if (LibfabricUtils::cudaSetCtx(use_cuda_addr_wa) == NIXL_SUCCESS && use_cuda_addr_wa) {
+            per_rail_cuda_device = false;
         }
     }
 
@@ -1012,6 +1319,9 @@ nixlLibfabricRailManager::progressActiveRails() {
         if (rail_id >= rails_.size()) {
             NIXL_ERROR << "Invalid rail ID: " << rail_id;
             continue;
+        }
+        if (per_rail_cuda_device) {
+            rails_[rail_id]->applyVramDeviceForProgress();
         }
         // Process completions on rails
         nixl_status_t status = rails_[rail_id]->progressCompletionQueue();
@@ -1082,7 +1392,11 @@ nixlLibfabricRailManager::deserializeMemoryKeys(const std::string &serialized_da
                                                 std::vector<uint64_t> &keys_out,
                                                 uint64_t &remote_addr_out) const {
     nixlSerDes ser_des;
-    ser_des.importStr(serialized_data);
+    const nixl_status_t import_status = ser_des.importStr(serialized_data);
+    if (import_status != NIXL_SUCCESS) {
+        NIXL_ERROR << "deserializeMemoryKeys: importStr failed, status=" << import_status;
+        return import_status;
+    }
     // Load all rail keys instead of just one
     keys_out.clear();
     keys_out.reserve(num_keys);
@@ -1129,7 +1443,11 @@ nixlLibfabricRailManager::deserializeConnectionInfo(
     std::vector<std::array<char, LF_EP_NAME_MAX_LEN>> &data_endpoints_out) const {
 
     nixlSerDes ser_des;
-    ser_des.importStr(serialized_data);
+    const nixl_status_t import_status = ser_des.importStr(serialized_data);
+    if (import_status != NIXL_SUCCESS) {
+        NIXL_ERROR << "deserializeConnectionInfo: importStr failed, status=" << import_status;
+        return import_status;
+    }
 
     // Use user prefix with standard suffixes
     std::string data_prefix = user_prefix + "_data_ep_";
@@ -1586,6 +1904,11 @@ nixlLibfabricNumaRailSelectionPolicy::buildNumaDataRails(const nixlLibfabricTopo
                       << " (out of range) for device " << device << ", skipping";
             continue;
         }
+        if (!topology->isNumaNearestDevice(device)) {
+            NIXL_DEBUG << "Device " << device << " is farther from NUMA node " << dev_numa_node_id
+                       << " than another device, skipping";
+            continue;
+        }
 
         // get parent switch bus id
         uint16_t numa_node_id = nixlLibfabricTopology::INVALID_NUMA_NODE_ID;
@@ -1666,7 +1989,9 @@ nixlLibfabricNumaRailSelectionPolicy::buildNumaDataRails(const nixlLibfabricTopo
                            << " at NUMA node " << numa_node_id << " is zero (internal error)";
                 return false;
             }
-            switch_rail_data.max_rails_ = switch_data.switch_link_speed_ / avg_nic_link_speed;
+            // a switch carries no more rails than it holds, though its link may fit more
+            switch_rail_data.max_rails_ = std::min(
+                switch_data.switch_link_speed_ / avg_nic_link_speed, switch_data.rail_ids_.size());
             switch_rail_data.rail_ids_.insert(switch_rail_data.rail_ids_.end(),
                                               switch_data.rail_ids_.begin(),
                                               switch_data.rail_ids_.end());

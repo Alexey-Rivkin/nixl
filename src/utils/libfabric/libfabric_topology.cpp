@@ -23,19 +23,26 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <cctype>
 #include <set>
+#include <map>
 #include <cmath>
 
 #include <rdma/fabric.h>
 #include <rdma/fi_domain.h>
 
 #ifdef HAVE_CUDA
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#else
 #include <cuda_runtime.h>
 #endif
+#endif
 
-nixlLibfabricTopology::nixlLibfabricTopology()
+nixlLibfabricTopology::nixlLibfabricTopology(const nixl_b_params_t &custom_params)
     : num_aws_accel(0),
       num_nvidia_accel(0),
+      num_amd_accel(0),
       num_numa_nodes(0),
       num_devices(0),
       topology_discovered(false),
@@ -43,7 +50,13 @@ nixlLibfabricTopology::nixlLibfabricTopology()
       avg_numa_speed(0),
       avg_nic_speed(0),
       avg_nic_upstream_speed(0),
-      has_pcie_devices_(false) {
+      has_pcie_devices_(false),
+      nics_set_(false) {
+
+    // NOTE: corresponding env var is NIXL_LIBFABRIC_NICS, and it overrides the custom parameter
+    nics_set_ = LibfabricUtils::getCustomStringParam(custom_params, "nics", nics_) == NIXL_SUCCESS;
+    std::transform(
+        nics_.begin(), nics_.end(), nics_.begin(), [](unsigned char c) { return std::tolower(c); });
 
     NIXL_TRACE << "Starting automatic topology discovery";
 
@@ -72,6 +85,18 @@ nixlLibfabricTopology::discoverTopology() {
         return status;
     }
 
+    // Discover accelerators from hwloc early, before provider selection. This lets
+    // the Neuron/EFA preflight (below) fire even when the libfabric provider falls
+    // back to tcp/sockets (see PR discussion on ai-dynamo/nixl#1994). The EFA path
+    // relies on num_aws_accel / num_nvidia_accel being populated for the preflight
+    // check; discoverHwlocTopology() skips its own discoverAccelWithHwloc() call
+    // because it was already made here.
+    status = discoverAccelWithHwloc();
+    if (status != NIXL_SUCCESS) {
+        NIXL_ERROR << "Failed to discover accelerators from hwloc";
+        return status;
+    }
+
     status = discoverProviderWithDevices();
     if (status != NIXL_SUCCESS) {
         return status;
@@ -88,8 +113,8 @@ nixlLibfabricTopology::discoverTopology() {
         }
         return status;
     }
-    // For EFA devices, build PCIe to Libfabric device mapping and full topology
-    if (provider_name == "efa") {
+    // For EFA / CXI devices, build PCIe to Libfabric device mapping and full topology
+    if (provider_name == "efa" || provider_name == "cxi") {
         // Discover hardware topology using hwloc
         status = discoverHwlocTopology();
         if (status != NIXL_SUCCESS) {
@@ -97,21 +122,26 @@ nixlLibfabricTopology::discoverTopology() {
             return status;
         }
 
-        // build nic info map regardless of accelerator to EFA mapping
+        // build nic info map regardless of accelerator to EFA / CXI mapping
         buildNicInfoMap();
 
-        // Build nVidia accelerator to EFA mapping based on PCIe topology
-        if (num_nvidia_accel > 0) {
+        neuronEfaPreflightForEfaProvider();
+
+        // Build nVidia accelerator to EFA / CXI mapping based on PCIe topology
+        if (num_nvidia_accel > 0 || num_amd_accel > 0) {
             status = buildAccelToEfaMapping();
             if (status != NIXL_SUCCESS) {
-                NIXL_ERROR << "Failed to build accelerator to EFA mapping";
+                NIXL_ERROR << "Failed to build accelerator to EFA / CXI mapping";
                 return status;
             }
+            orderUnusedDevicesLast();
         }
     } else {
         // For TCP/sockets devices, bypass complex topology discovery
         NIXL_INFO << "Using simplified topology for " << provider_name
                   << " devices (no topology mapping needed)";
+
+        neuronEfaPreflightForNonEfaProvider();
 
         // Set basic values without hwloc discovery
         num_nvidia_accel = 0; // TCP doesn't need accelerator topology
@@ -126,6 +156,90 @@ nixlLibfabricTopology::discoverTopology() {
     return NIXL_SUCCESS;
 }
 
+// Preflight: warn on Neuron-accelerator vs EFA-NIC count mismatches when the
+// libfabric EFA provider is selected. AWS Trainium instances that support DI
+// need one EFA NIC per Neuron device (e.g. 16 per-device EFA NICs on
+// trn2.48xlarge). Some smaller Neuron instance types (e.g. trn2.3xlarge) expose
+// only a single host-level EFA NIC and are not sufficient for FI_HMEM_NEURON
+// memory registration on all Neuron devices. Also, EFA-typed NICs must be
+// attached explicitly at instance launch time via
+// `--network-interfaces InterfaceType=efa`; the AWS default only attaches an
+// ENA NIC. Warn here so users see a clear diagnostic at plugin init rather than
+// a mysterious fi_mr_reg -EINVAL later during memory registration.
+//
+// Called from the EFA / CXI branch of discoverTopology(); returns without any
+// log message on CXI hosts, since Neuron devices don't coexist with CXI
+// (HPE Slingshot) interconnects.
+void
+nixlLibfabricTopology::neuronEfaPreflightForEfaProvider() {
+    if (provider_name != "efa") {
+        return;
+    }
+    if (!(num_aws_accel > 0 && num_nvidia_accel == 0)) {
+        return;
+    }
+    const size_t efa_nic_count = nic_info_map.size();
+    if (efa_nic_count == 0) {
+        NIXL_WARN << "Discovered " << num_aws_accel
+                  << " Neuron accelerator(s) but 0 EFA NIC(s) with usable PCIe topology; "
+                     "FI_HMEM_NEURON memory registration will fail. On AWS, launch the instance "
+                     "with EFA network interfaces attached (e.g. `--network-interfaces "
+                     "InterfaceType=efa` per NetworkCardIndex). On trn2.48xlarge attach 16 "
+                     "EFA NICs (one per Neuron device); on Trn3 attach the count matching the "
+                     "instance size. Instance types without any per-Neuron-device EFA "
+                     "(e.g. trn2.3xlarge, which exposes only a single host-level EFA) are not "
+                     "supported by the libfabric plugin for VRAM_SEG memory transfers.";
+    } else if (static_cast<int>(efa_nic_count) < num_aws_accel) {
+        NIXL_WARN << "Discovered " << num_aws_accel << " Neuron accelerator(s) but only "
+                  << efa_nic_count
+                  << " EFA NIC(s) with usable PCIe topology. Three cases: "
+                     "(1) trn1.32xlarge has 16 Neuron devices and 8 EFA NICs by design "
+                     "(2 Neurons share each EFA); if this is trn1.32xlarge, the plugin "
+                     "works and this warning can be ignored. "
+                     "(2) trn2.3xlarge (or a similar smaller Trn2 with only a single "
+                     "host-level EFA and no per-device EFA) cannot register Neuron device "
+                     "memory for RDMA; use trn2.48xlarge instead. "
+                     "(3) trn2.48xlarge or a larger Trn2/Trn3 instance launched without "
+                     "all EFA NICs attached: verify that all EFA network interfaces were "
+                     "attached at launch time via `--network-interfaces InterfaceType=efa` "
+                     "for each NetworkCardIndex (the AWS default attaches only an ENA NIC, "
+                     "not EFA). FI_HMEM_NEURON memory registration will fail for Neuron "
+                     "devices without a paired EFA NIC.";
+    } else if (static_cast<int>(efa_nic_count) > num_aws_accel &&
+               (static_cast<int>(efa_nic_count) % num_aws_accel) != 0) {
+        NIXL_WARN << "Discovered " << num_aws_accel << " Neuron accelerator(s) and "
+                  << efa_nic_count
+                  << " EFA NIC(s); NIC count is not a multiple of Neuron count, "
+                     "rail selection policy may be sub-optimal";
+    } else {
+        NIXL_INFO << "Neuron/EFA preflight: " << num_aws_accel << " Neuron device(s), "
+                  << efa_nic_count << " EFA NIC(s) (" << (efa_nic_count / num_aws_accel)
+                  << " NIC(s) per Neuron device)";
+    }
+}
+
+// Preflight for the TCP/sockets fallback with Neuron accelerators present: this
+// typically means the instance has Neuron devices but no EFA NIC was found
+// (either the instance type has no per-Neuron-device EFA, or it was launched
+// without any EFA-typed network interfaces). Called before num_aws_accel is
+// cleared in the TCP branch of discoverTopology().
+void
+nixlLibfabricTopology::neuronEfaPreflightForNonEfaProvider() {
+    if (!(num_aws_accel > 0 && num_nvidia_accel == 0)) {
+        return;
+    }
+    NIXL_WARN << "Discovered " << num_aws_accel
+              << " Neuron accelerator(s) but the libfabric provider selected `" << provider_name
+              << "` (no EFA). FI_HMEM_NEURON memory registration is not available on the `"
+              << provider_name
+              << "` provider. On AWS, launch the instance with EFA network interfaces attached "
+                 "(e.g. `--network-interfaces InterfaceType=efa` per NetworkCardIndex). On "
+                 "trn2.48xlarge attach 16 EFA NICs (one per Neuron device); on Trn3 attach the "
+                 "count matching the instance size. Instance types without any per-Neuron-device "
+                 "EFA (e.g. trn2.3xlarge, which exposes only a single host-level EFA) are not "
+                 "supported by the libfabric plugin for VRAM_SEG memory transfers.";
+}
+
 nixl_status_t
 nixlLibfabricTopology::discoverProviderWithDevices() {
     // Use the utility function from libfabric_common
@@ -138,6 +252,8 @@ nixlLibfabricTopology::discoverProviderWithDevices() {
     // Set device type based on discovered provider
     if (provider_name == "efa") {
         NIXL_INFO << "Discovered " << num_devices << " EFA devices";
+    } else if (provider_name == "cxi") {
+        NIXL_INFO << "Discovered " << num_devices << " CXI devices";
     } else if (provider_name == "tcp" || provider_name == "sockets") {
         NIXL_INFO << "Discovered " << num_devices << " " << provider_name
                   << " devices (TCP fallback)";
@@ -258,13 +374,14 @@ nixlLibfabricTopology::getNumaRailCount() const {
 void
 nixlLibfabricTopology::printTopologyInfo() const {
     NIXL_INFO << "Topology: " << num_numa_nodes << " NUMA nodes, " << num_devices << " NICs, "
-              << num_nvidia_accel << " NVIDIA GPUs, " << num_aws_accel << " AWS accelerators";
+              << num_nvidia_accel << " NVIDIA GPUs, " << num_amd_accel << " AMD GPUs, "
+              << num_aws_accel << " AWS accelerators";
     if (avg_nic_speed > 0) {
         NIXL_INFO << "Avg NIC bandwidth: " << avg_nic_speed << " Gbps";
     }
     NIXL_TRACE << "=== Libfabric Topology Information ===";
     NIXL_TRACE << "Topology discovered: " << (topology_discovered ? "Yes" : "No");
-    NIXL_TRACE << "Number of AWS accelerators: " << num_aws_accel;
+    NIXL_TRACE << "Number of AWS Neuron accelerators: " << num_aws_accel;
     NIXL_TRACE << "Number of NUMA nodes: " << num_numa_nodes;
     NIXL_TRACE << "Number of EFA devices: " << num_devices;
     NIXL_TRACE << "EFA devices: ";
@@ -381,13 +498,11 @@ nixlLibfabricTopology::discoverHwlocTopology() {
         NIXL_ERROR << "hwloc topology not initialized";
         return NIXL_ERR_BACKEND;
     }
-    // Discover accelerators and EFA devices using hwloc
-    nixl_status_t status = discoverAccelWithHwloc();
-    if (status != NIXL_SUCCESS) {
-        NIXL_ERROR << "Failed to discover accelerators with hwloc";
-        return status;
-    }
-    status = discoverEfaDevicesWithHwloc();
+    // Note: discoverAccelWithHwloc() is intentionally NOT called here. It is
+    // called earlier from discoverTopology(), before provider selection, so
+    // that num_aws_accel / num_nvidia_accel are available for the Neuron/EFA
+    // preflight in both the EFA and TCP-fallback paths.
+    nixl_status_t status = discoverRDMADevicesWithHwloc();
     if (status != NIXL_SUCCESS) {
         NIXL_ERROR << "Failed to discover EFA devices with hwloc";
         return status;
@@ -406,33 +521,43 @@ nixl_status_t
 nixlLibfabricTopology::discoverAccelWithHwloc() {
     num_aws_accel = 0;
     num_nvidia_accel = 0;
+    num_amd_accel = 0;
     // Find all PCI devices and log detailed information
-    static const char *vendor_names[2] = {"NEURON", "NVIDIA"};
     hwloc_obj_t pci_obj = nullptr;
     while ((pci_obj = hwloc_get_next_pcidev(hwloc_topology, pci_obj)) != nullptr) {
         const bool is_nvidia_accel = isNvidiaAccel(pci_obj);
-        if (is_nvidia_accel || isNeuronAccel(pci_obj)) {
+        const bool is_neuron_accel = isNeuronAccel(pci_obj);
+        const bool is_amd_accel = isAmdAccel(pci_obj);
+
+        if (is_nvidia_accel || is_neuron_accel || is_amd_accel) {
             std::string pcie_addr = getPcieAddressFromHwlocObj(pci_obj);
             // Get device and vendor info
             uint16_t vendor_id = pci_obj->attr->pcidev.vendor_id;
             uint16_t device_id = pci_obj->attr->pcidev.device_id;
             uint16_t class_id = pci_obj->attr->pcidev.class_id;
 
-            NIXL_TRACE << "Found " << vendor_names[is_nvidia_accel] << " accelerator "
-                       << num_aws_accel << ": " << pcie_addr << " (vendor=" << std::hex << vendor_id
-                       << ", device=" << device_id << ", class=" << class_id << std::dec << ")";
+            const char *vendor_name = is_nvidia_accel ? "NVIDIA" : is_amd_accel ? "AMD" : "NEURON";
 
-            num_aws_accel++;
-            num_nvidia_accel += is_nvidia_accel;
+            NIXL_TRACE << "Found " << vendor_name << " accelerator: " << pcie_addr
+                       << " (vendor=" << std::hex << vendor_id << ", device=" << device_id
+                       << ", class=" << class_id << std::dec << ")";
+
+            if (is_nvidia_accel) {
+                num_nvidia_accel++;
+            } else if (is_amd_accel) {
+                num_amd_accel++;
+            } else {
+                num_aws_accel++;
+            }
         }
     }
 
-    NIXL_TRACE << "Discovered " << num_aws_accel << " "
-               << vendor_names[num_aws_accel == num_nvidia_accel] << " devices via hwloc";
+    NIXL_TRACE << "Discovered " << num_nvidia_accel << " NVIDIA, " << num_amd_accel << " AMD, and "
+               << num_aws_accel << " Neuron accelerators via hwloc";
 
     // If we found more than 8 NVIDIA accelerators on P5en, investigate further
     if (num_nvidia_accel > 8) {
-        NIXL_WARN << "Found " << num_aws_accel
+        NIXL_WARN << "Found " << num_nvidia_accel
                   << " NVIDIA accelerators, but P5en should have 8. Investigating...";
 
         // List all NVIDIA devices to understand what we're seeing
@@ -454,24 +579,26 @@ nixlLibfabricTopology::discoverAccelWithHwloc() {
 }
 
 nixl_status_t
-nixlLibfabricTopology::discoverEfaDevicesWithHwloc() {
-    // EFA devices are already discovered via libfabric
+nixlLibfabricTopology::discoverRDMADevicesWithHwloc() {
+    // Provider devices are already discovered via libfabric
     // This method validates the hwloc discovery matches libfabric discovery
-    int hwloc_efa_count = 0;
+    int hwloc_provider_count = 0;
     hwloc_obj_t pci_obj = nullptr;
     while ((pci_obj = hwloc_get_next_pcidev(hwloc_topology, pci_obj)) != nullptr) {
-        if (isEfaDevice(pci_obj)) {
-            hwloc_efa_count++;
-            NIXL_TRACE << "Found EFA device via hwloc: " << getPcieAddressFromHwlocObj(pci_obj);
+        const std::string pcie_addr = getPcieAddressFromHwlocObj(pci_obj);
+        if (!pcie_addr.empty() &&
+            pcie_to_libfabric_map.find(pcie_addr) != pcie_to_libfabric_map.end()) {
+            hwloc_provider_count++;
+            NIXL_TRACE << "Found " << getProviderName() << " device via hwloc: " << pcie_addr;
         }
     }
 
-    NIXL_TRACE << "hwloc found " << hwloc_efa_count << " EFA devices, libfabric found "
-               << num_devices;
+    NIXL_TRACE << "hwloc found " << hwloc_provider_count << " " << getProviderName()
+               << " devices, libfabric found " << num_devices;
 
-    if (hwloc_efa_count != num_devices) {
-        NIXL_DEBUG << "Mismatch between hwloc (" << hwloc_efa_count << ") and libfabric ("
-                   << num_devices << ") EFA device counts";
+    if (hwloc_provider_count != num_devices) {
+        NIXL_DEBUG << "Mismatch between hwloc (" << hwloc_provider_count << ") and libfabric ("
+                   << num_devices << ") " << getProviderName() << " device counts";
     }
 
     return NIXL_SUCCESS;
@@ -493,6 +620,10 @@ nixlLibfabricTopology::buildPcieToLibfabricMapping() {
 
     // Configure hints for the discovered provider
     // This ensures consistency between device discovery and PCIe mapping
+    if (provider_name == "cxi") {
+        hints->domain_attr->mr_mode = FI_MR_LOCAL | FI_MR_HMEM | FI_MR_VIRT_ADDR | FI_MR_ALLOCATED |
+            FI_MR_PROV_KEY | FI_MR_ENDPOINT;
+    }
     hints->fabric_attr->prov_name = strdup(provider_name.c_str());
 
     int ret = fi_getinfo(FI_VERSION(1, 18), NULL, NULL, 0, hints, &info);
@@ -573,10 +704,10 @@ nixlLibfabricTopology::buildTopologyAwareGrouping() {
         discovered_nics.push_back(entry.second);
     }
 
-    // Step 2: Discover accelerators
+    // Step 2: Discover accelerators (NVIDIA and AMD)
     hwloc_obj_t pci_obj = nullptr;
     while ((pci_obj = hwloc_get_next_pcidev(hwloc_topology, pci_obj)) != nullptr) {
-        if (isNvidiaAccel(pci_obj)) {
+        if (isNvidiaAccel(pci_obj) || isAmdAccel(pci_obj)) {
             AccelInfo accel;
             accel.hwloc_node = pci_obj;
             accel.domain_id = pci_obj->attr->pcidev.domain;
@@ -601,12 +732,26 @@ nixlLibfabricTopology::buildTopologyAwareGrouping() {
         return status;
     }
     // Step 4: Convert groups to Accelerator→EFA mapping
+    std::set<std::string> judged_nics;
     for (size_t group_idx = 0; group_idx < nic_groups.size(); ++group_idx) {
         const auto &group = nic_groups[group_idx];
         if (group.has_accel) {
             std::vector<std::string> accel_efa_devices;
             for (const auto &nic : group.nics) {
                 accel_efa_devices.push_back(nic.libfabric_name);
+                // The verdict follows where this NIC and the group's accelerator meet, and a
+                // NIC shared by several accelerators keeps true only when every pairing does.
+                // The groups hold copies of the NicInfo values, so the answer goes on the map
+                // entry.
+                auto nic_itr = nic_info_map.find(nic.libfabric_name);
+                if (nic_itr != nic_info_map.end()) {
+                    hwloc_obj_t meeting = nullptr;
+                    pathDistance(group.closest_accel.hwloc_node, nic.hwloc_node, &meeting);
+                    const bool via_switch = isPcieSwitch(meeting);
+                    bool &verdict = nic_itr->second.accel_via_pcie_switch;
+                    verdict = judged_nics.insert(nic.libfabric_name).second ? via_switch :
+                                                                              verdict && via_switch;
+                }
             }
             // Find accelerator index in our discovered accelerators list
             int accel_index = -1;
@@ -638,7 +783,40 @@ nixlLibfabricTopology::buildTopologyAwareGrouping() {
             }
         }
     }
+
+    // Report the PCIe-path verdict per device, so a plugin init states which devices need
+    // the PCIe (BAR1) dmabuf mapping.
+    size_t pcie_path_nic_count = 0;
+    for (const auto &entry : nic_info_map) {
+        const bool pcie_mapping = entry.second.accel_via_pcie_switch;
+        if (pcie_mapping) {
+            pcie_path_nic_count++;
+        }
+        NIXL_DEBUG << "Device " << entry.first << " reaches its closest accelerator "
+                   << (pcie_mapping ? "through a PCIe switch" : "through the host");
+    }
+    NIXL_INFO << "GPU dmabuf mapping: " << pcie_path_nic_count << " of " << nic_info_map.size()
+              << " device(s) reach their accelerator through a PCIe switch";
+
     return NIXL_SUCCESS;
+}
+
+bool
+nixlLibfabricTopology::isPcieSwitch(hwloc_obj_t obj) {
+    return obj != nullptr && obj->type == HWLOC_OBJ_BRIDGE && obj->attr != nullptr &&
+        obj->attr->bridge.upstream_type == HWLOC_OBJ_BRIDGE_PCI;
+}
+
+bool
+nixlLibfabricTopology::nicSharesPcieSwitchWithAccel(const std::string &efa_device) const {
+    const auto itr = nic_info_map.find(efa_device);
+    if (itr == nic_info_map.end()) {
+        NIXL_DEBUG << "No NIC info for EFA device " << efa_device
+                   << "; reporting no PCIe path to an accelerator";
+        return false;
+    }
+
+    return itr->second.accel_via_pcie_switch;
 }
 
 void
@@ -683,7 +861,10 @@ nixlLibfabricTopology::buildNicInfoMap() {
         }
     }
 
+    selectNics();
+
     // now compute the capacity limit of each NUMA node and some other topology metrics
+    markNumaNearestNics();
     buildNumaSpeedMap();
     calcAvgNumaNodeBandwidth();
     calcAvgNicBandwidth();
@@ -759,16 +940,19 @@ nixlLibfabricTopology::isNeuronAccel(hwloc_obj_t obj) const {
 }
 
 bool
-nixlLibfabricTopology::isEfaDevice(hwloc_obj_t obj) const {
+nixlLibfabricTopology::isAmdAccel(hwloc_obj_t obj) const {
     if (!obj || obj->type != HWLOC_OBJ_PCI_DEVICE) {
         return false;
     }
-    NIXL_TRACE << "Checking isEfaDevice on device " << std::hex << std::showbase
-               << obj->attr->pcidev.vendor_id << " " << obj->attr->pcidev.device_id;
-
-    // Amazon EFA vendor ID is 0x1d0f, device ID matches 0xefa* (wildcard for any EFA device)
-    return obj->attr->pcidev.vendor_id == 0x1d0f &&
-        (obj->attr->pcidev.device_id & 0xfff0) == 0xefa0;
+    // AMD vendor ID is 0x1002
+    if (obj->attr->pcidev.vendor_id != 0x1002) {
+        return false;
+    }
+    // Only count devices with GPU class (0x300-0x3ff for display controllers)
+    // Class 0x302 is 3D controller (GPU), 0x680 is other devices (network, etc.)
+    // MI300X uses class 0x1200 (Processing accelerators), consumer GPUs use 0x300-0x3ff
+    uint16_t class_id = obj->attr->pcidev.class_id;
+    return (class_id >= 0x300 && class_id < 0x400) || (class_id >= 0x1200 && class_id < 0x1300);
 }
 
 size_t
@@ -906,6 +1090,10 @@ nixlLibfabricTopology::collectNicInfo(NicInfo &nic,
     nic.bus_id = bus_id;
     nic.device_id = device_id;
     nic.function_id = function_id;
+    // Filled in by buildTopologyAwareGrouping() once NIC/accelerator grouping runs.
+    nic.accel_via_pcie_switch = false;
+    // Cleared by markNumaNearestNics() once NUMA node distances are known.
+    nic.numa_nearest = true;
     if (!getPcieDevParentSwitchData(hwloc_node,
                                     pcie_addr,
                                     nic.parent_switch_domain,
@@ -947,6 +1135,12 @@ nixlLibfabricTopology::buildNumaSpeedMap() {
             NIXL_TRACE << "NIC " << nic_info.libfabric_name
                        << " is not associated with a NUMA node and therefore will not be taken "
                           "into consideration for DRAM_SEG NUMA-aware rail selection";
+            continue;
+        }
+        if (!nic_info.numa_nearest) {
+            NIXL_TRACE << "NIC " << nic_info.libfabric_name << " is farther from NUMA node "
+                       << nic_info.numa_node_id << " than another NIC and adds nothing to its "
+                       << "DRAM_SEG capacity";
             continue;
         }
         max_node_id = std::max(max_node_id, nic_info.numa_node_id);
@@ -1132,7 +1326,13 @@ nixlLibfabricTopology::calcAvgNicUpstreamBandwidth() {
     size_t speed = 0;
     bool speed_valid = false;
     size_t total_speed = 0;
+    // count only the NICs that make up NUMA node capacity (at least one is always kept)
+    size_t nic_count = 0;
     for (const auto &entry : nic_info_map) {
+        if (!entry.second.numa_nearest) {
+            continue;
+        }
+        ++nic_count;
         size_t curr_speed = entry.second.upstream_link_speed;
         if (!speed_valid) {
             speed = curr_speed;
@@ -1151,10 +1351,171 @@ nixlLibfabricTopology::calcAvgNicUpstreamBandwidth() {
             << "NIC upstream link bandwidth is uniform across all PCIe devices with bandwidth: "
             << avg_nic_upstream_speed << " Gbps";
     } else {
-        avg_nic_upstream_speed = total_speed / nic_info_map.size();
+        avg_nic_upstream_speed = total_speed / nic_count;
         NIXL_WARN << "NIC upstream link bandwidth is non-uniform across all PCIe devices with "
                      "average bandwidth: "
                   << avg_nic_upstream_speed << " Gbps, rail selection policy may be sub-optimal";
+    }
+}
+
+namespace {
+// An object that adds to a path's distance when the path crosses it: a PCIe bridge, or a
+// CPU package, group or die.
+bool
+countsTowardDistance(hwloc_obj_t obj) {
+    switch (obj->type) {
+    case HWLOC_OBJ_BRIDGE:
+    case HWLOC_OBJ_PACKAGE:
+    case HWLOC_OBJ_GROUP:
+    case HWLOC_OBJ_DIE:
+        return true;
+    default:
+        return false;
+    }
+}
+} // namespace
+
+int
+nixlLibfabricTopology::pathDistance(hwloc_obj_t from, hwloc_obj_t to, hwloc_obj_t *meeting) {
+    if (from == nullptr || to == nullptr) {
+        return -1;
+    }
+    std::vector<hwloc_obj_t> from_path;
+    for (hwloc_obj_t obj = from; obj != nullptr; obj = obj->parent) {
+        from_path.push_back(obj);
+    }
+    int to_distance = 0;
+    for (hwloc_obj_t obj = to; obj != nullptr; obj = obj->parent) {
+        const auto meet = std::find(from_path.begin(), from_path.end(), obj);
+        if (meet != from_path.end()) {
+            if (meeting != nullptr) {
+                *meeting = obj;
+            }
+            const auto from_distance = meet == from_path.begin() ?
+                0 :
+                std::count_if(from_path.begin() + 1, meet, countsTowardDistance);
+            return static_cast<int>(from_distance) + to_distance;
+        }
+        if (obj != to && countsTowardDistance(obj)) {
+            ++to_distance;
+        }
+    }
+    return -1;
+}
+
+void
+nixlLibfabricTopology::selectNics() {
+    const bool set_by_user = nics_set_;
+    if (provider_name != "efa") {
+        if (set_by_user) {
+            NIXL_WARN << "nics=" << nics_ << " applies to EFA devices only; ignored for provider "
+                      << provider_name;
+        }
+        return;
+    }
+    if (nics_ != "rdma" && nics_ != "converged") {
+        if (set_by_user) {
+            NIXL_WARN << "Unknown nics value \"" << nics_
+                      << "\"; expected rdma|converged. Falling back to rdma.";
+        }
+        nics_ = "rdma";
+    }
+    // A first grouping pass tells the two kinds apart: the devices it maps to an accelerator
+    // are RDMA devices, and the rest converged ones. discoverTopology() groups the
+    // devices that stay.
+    if ((num_nvidia_accel == 0 && num_amd_accel == 0) || buildAccelToEfaMapping() != NIXL_SUCCESS ||
+        pci_to_efa_devices.empty()) {
+        if (set_by_user) {
+            NIXL_WARN << "nics=" << nics_ << " needs NVIDIA or AMD accelerators mapped to EFA "
+                      << "devices. Using every EFA device.";
+        }
+        return;
+    }
+    std::set<std::string> rdma_nics;
+    for (const auto &entry : pci_to_efa_devices) {
+        rdma_nics.insert(entry.second.begin(), entry.second.end());
+    }
+    const bool keep_rdma = nics_ == "rdma";
+    // A device without NIC info (no hwloc object) cannot be classified, and stays.
+    std::vector<std::string> left_out;
+    for (const auto &entry : nic_info_map) {
+        if ((rdma_nics.count(entry.first) != 0) != keep_rdma) {
+            left_out.push_back(entry.first);
+        }
+    }
+    if (left_out.size() == nic_info_map.size()) {
+        NIXL_WARN << "No converged EFA device found; nics=converged uses the RDMA devices";
+        return;
+    }
+    for (const auto &name : left_out) {
+        NIXL_INFO << "EFA device " << name << " is " << (keep_rdma ? "a converged" : "an RDMA")
+                  << " device, left out by nics=" << nics_;
+        const auto pcie = libfabric_to_pcie_map.find(name);
+        if (pcie != libfabric_to_pcie_map.end()) {
+            pcie_to_libfabric_map.erase(pcie->second);
+            nic_speed_map.erase(pcie->second);
+            libfabric_to_pcie_map.erase(pcie);
+        }
+        nic_info_map.erase(name);
+        all_devices.erase(std::remove(all_devices.begin(), all_devices.end(), name),
+                          all_devices.end());
+    }
+    num_devices = all_devices.size();
+}
+
+void
+nixlLibfabricTopology::markNumaNearestNics() {
+    std::unordered_map<uint16_t, int> shortest;
+    std::vector<std::pair<NicInfo *, int>> distances;
+    for (auto &entry : nic_info_map) {
+        NicInfo &nic = entry.second;
+        if (nic.numa_node_id == INVALID_NUMA_NODE_ID) {
+            continue;
+        }
+        const int distance = pathDistance(
+            hwloc_get_numanode_obj_by_os_index(hwloc_topology, nic.numa_node_id), nic.hwloc_node);
+        if (distance < 0) {
+            continue;
+        }
+        distances.emplace_back(&nic, distance);
+        auto itr = shortest.emplace(nic.numa_node_id, distance).first;
+        itr->second = std::min(itr->second, distance);
+    }
+    for (const auto &[nic, distance] : distances) {
+        const int nearest = shortest[nic->numa_node_id];
+        if (distance > nearest) {
+            nic->numa_nearest = false;
+            NIXL_INFO << "EFA device " << nic->libfabric_name << " is at distance " << distance
+                      << " from NUMA node " << nic->numa_node_id << ", farther than its nearest "
+                      << "device(s) at distance " << nearest << ", and carries no NUMA-aware "
+                      << "DRAM_SEG rails";
+        }
+    }
+}
+
+bool
+nixlLibfabricTopology::isNumaNearestDevice(const std::string &efa_device) const {
+    const auto itr = nic_info_map.find(efa_device);
+    return itr == nic_info_map.end() || itr->second.numa_nearest;
+}
+
+void
+nixlLibfabricTopology::orderUnusedDevicesLast() {
+    // grouping fell back to every device, so every device carries data
+    if (pci_to_efa_devices.empty()) {
+        return;
+    }
+    std::set<std::string> accel_devices;
+    for (const auto &entry : pci_to_efa_devices) {
+        accel_devices.insert(entry.second.begin(), entry.second.end());
+    }
+    const auto first_unused =
+        std::stable_partition(all_devices.begin(), all_devices.end(), [&](const std::string &dev) {
+            return accel_devices.count(dev) != 0 || isNumaNearestDevice(dev);
+        });
+    for (auto itr = first_unused; itr != all_devices.end(); ++itr) {
+        NIXL_INFO << "EFA device " << *itr << " is nearest to no accelerator or NUMA node, and "
+                  << "moves to rail " << (itr - all_devices.begin());
     }
 }
 
@@ -1164,115 +1525,73 @@ nixlLibfabricTopology::groupNicsWithAccel(const std::vector<NicInfo> &discovered
                                           std::vector<NicGroup> &nic_groups) {
     nic_groups.clear();
 
-    // Implement NIXL's topology-aware NIC grouping algorithm
+    // Sort NICs by bus ID for consistent assignment
+    std::vector<NicInfo> nics = discovered_nics;
+    std::sort(nics.begin(), nics.end(), [](const NicInfo &a, const NicInfo &b) {
+        if (a.bus_id != b.bus_id) {
+            return a.bus_id < b.bus_id;
+        }
+        return a.device_id < b.device_id;
+    });
 
-    // Step 1: Mark topology nodes that have NICs in their subtree
-    std::unordered_map<hwloc_obj_t, int> node_group_counts;
-    std::unordered_map<hwloc_obj_t, std::vector<NicInfo>> node_nics;
-    std::set<hwloc_obj_t> nic_subtree_nodes;
-    // Mark all nodes that have NICs in their subtree and collect NICs per node
-    for (const auto &nic : discovered_nics) {
-        hwloc_obj_t node = nic.hwloc_node;
-        node_nics[node].push_back(nic);
-        while (node) {
-            nic_subtree_nodes.insert(node);
-            node = node->parent;
+    // Step 1: Find the nearest NICs of each accelerator by pathDistance(), keyed by NIC index so
+    // that accelerators with the same nearest NICs share an entry
+    std::map<std::vector<size_t>, std::vector<size_t>> accel_by_nearest;
+    for (size_t accel_idx = 0; accel_idx < discovered_accel.size(); ++accel_idx) {
+        int shortest = -1;
+        std::vector<size_t> nearest;
+        for (size_t nic_idx = 0; nic_idx < nics.size(); ++nic_idx) {
+            const int distance =
+                pathDistance(discovered_accel[accel_idx].hwloc_node, nics[nic_idx].hwloc_node);
+            if (distance < 0 || (shortest >= 0 && distance > shortest)) {
+                continue;
+            }
+            if (distance != shortest) {
+                shortest = distance;
+                nearest.clear();
+            }
+            nearest.push_back(nic_idx);
+        }
+        if (!nearest.empty()) {
+            accel_by_nearest[nearest].push_back(accel_idx);
         }
     }
 
-    // Step 2: For each accelerator, walk up until finding a NIC subtree node and increment its
-    // count
-    std::unordered_map<hwloc_obj_t, std::vector<AccelInfo>> node_accel;
-
-    for (const auto &accel : discovered_accel) {
-        hwloc_obj_t node = accel.hwloc_node;
-
-        while (node) {
-            if (nic_subtree_nodes.find(node) != nic_subtree_nodes.end()) {
-                node_group_counts[node]++;
-                node_accel[node].push_back(accel);
-                break;
+    // Step 2: Split each set of nearest NICs among its accelerators in bus order, or share it
+    // when there are fewer NICs than accelerators
+    std::vector<bool> paired(nics.size(), false);
+    for (const auto &[nearest, accels] : accel_by_nearest) {
+        const bool share = nearest.size() < accels.size();
+        if (share) {
+            NIXL_DEBUG << "Fewer NICs (" << nearest.size() << ") than accelerators ("
+                       << accels.size() << ") nearest to them - sharing all NICs with each "
+                       << "accelerator";
+        }
+        const size_t per_accel = nearest.size() / accels.size();
+        const size_t extra = nearest.size() % accels.size();
+        size_t next = 0;
+        for (size_t i = 0; i < accels.size(); ++i) {
+            NicGroup group{};
+            group.has_accel = true;
+            group.closest_accel = discovered_accel[accels[i]];
+            const size_t first = share ? 0 : next;
+            const size_t count = share ? nearest.size() : per_accel + (i < extra ? 1 : 0);
+            for (size_t k = first; k < first + count; ++k) {
+                group.nics.push_back(nics[nearest[k]]);
+                paired[nearest[k]] = true;
             }
-            node = node->parent;
+            next = first + count;
+            nic_groups.push_back(group);
         }
     }
 
-    // Step 3: Collect all NICs that need to be grouped and assign them to ancestor nodes
-    std::unordered_map<hwloc_obj_t, std::vector<NicInfo>> ancestor_nics;
-
-    for (const auto &pair : node_nics) {
-        hwloc_obj_t nic_node = pair.first;
-        const std::vector<NicInfo> &nics = pair.second;
-
-        // Find the ancestor with group count > 0
-        hwloc_obj_t target_node = nic_node;
-        while (target_node) {
-            if (node_group_counts[target_node] > 0) {
-                // Add these NICs to this ancestor
-                ancestor_nics[target_node].insert(
-                    ancestor_nics[target_node].end(), nics.begin(), nics.end());
-                break;
-            }
-            target_node = target_node->parent;
-        }
-        // If no ancestor found with groups, create individual groups
-        if (!target_node) {
-            for (const auto &nic : nics) {
-                NicGroup group;
-                group.nics.push_back(nic);
-                group.has_accel = false;
-                group.closest_accel.hwloc_node = nullptr;
-                group.common_ancestor = nic.hwloc_node;
-                nic_groups.push_back(group);
-            }
-        }
-    }
-    // Step 4: Split NICs among accelerators for each ancestor node
-    for (const auto &pair : ancestor_nics) {
-        hwloc_obj_t ancestor = pair.first;
-        std::vector<NicInfo> nics = pair.second;
-        int num_groups = node_group_counts[ancestor];
-        const std::vector<AccelInfo> &accel = node_accel[ancestor];
-
-        if (num_groups > 0 && !accel.empty()) {
-            // Sort NICs by bus ID for consistent assignment
-            std::sort(nics.begin(), nics.end(), [](const NicInfo &a, const NicInfo &b) {
-                if (a.bus_id != b.bus_id) {
-                    return a.bus_id < b.bus_id;
-                }
-                return a.device_id < b.device_id;
-            });
-
-            // Split NICs among accelerators
-            const int nics_per_group = nics.size() / num_groups;
-            const int extra_nics = nics.size() % num_groups;
-
-            size_t nic_idx = 0;
-            for (int group_idx = 0; group_idx < num_groups && group_idx < (int)accel.size();
-                 ++group_idx) {
-                NicGroup group;
-                group.has_accel = true;
-                group.closest_accel = accel[group_idx];
-                group.common_ancestor = ancestor;
-
-                if (nics.size() < (size_t)num_groups) {
-                    // Give all NICs to this accelerator
-                    NIXL_DEBUG << "Fewer NICs (" << nics.size() << ") than accelerators ("
-                               << num_groups
-                               << ") at ancestor - sharing all NICs with each accelerator";
-                    group.nics = nics;
-                } else {
-                    // Assign NICs to this group via partitioning
-                    int group_size = nics_per_group + (group_idx < extra_nics ? 1 : 0);
-                    for (int i = 0; i < group_size && nic_idx < nics.size(); ++i, ++nic_idx) {
-                        group.nics.push_back(nics[nic_idx]);
-                    }
-                }
-
-                if (!group.nics.empty()) {
-                    nic_groups.push_back(group);
-                }
-            }
+    // A NIC nearest to no accelerator stays in a group of its own
+    for (size_t nic_idx = 0; nic_idx < nics.size(); ++nic_idx) {
+        if (!paired[nic_idx]) {
+            NicGroup group{};
+            group.nics.push_back(nics[nic_idx]);
+            group.has_accel = false;
+            nic_groups.push_back(group);
         }
     }
 

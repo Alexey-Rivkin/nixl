@@ -37,7 +37,7 @@ def _load_ep_module() -> str:
             ) from e
     # No CUDA stack detected — use whatever backend is installed.
     errors: list[BaseException] = []
-    for mod_name in ("nixl_ep_cu13", "nixl_ep_cu12"):
+    for mod_name in ("nixl_ep_cu13",):
         try:
             return importlib.import_module(mod_name).__name__
         except (ImportError, OSError) as e:
@@ -64,7 +64,7 @@ for sub_name in submodules:
         if not attr.startswith("_"):
             setattr(sys.modules[__name__], attr, getattr(module, attr))
 
-# Expose public symbols from the backend __init__ (Config, topk_idx_t, etc.)
+# Expose public symbols from the backend __init__ (topk_idx_t, etc.)
 for attr in dir(_pkg):
     if not attr.startswith("_"):
         setattr(sys.modules[__name__], attr, getattr(_pkg, attr))

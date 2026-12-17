@@ -29,18 +29,11 @@
 
 namespace {
 
-std::string
-getAccelType(const nixl_b_params_t *custom_params) {
-    if (!custom_params) {
-        return "";
-    }
-    auto it = custom_params->find("type");
-    return (it != custom_params->end()) ? it->second : "";
-}
-
 template<typename... Args>
 std::unique_ptr<nixlObjEngineImpl>
 createAccelEngine(const nixl_b_params_t *custom_params, Args &&...args) {
+    // The registry maps an empty type to the standard engine and reports that
+    // case with its own message, so pass the type through unchanged.
     try {
         return objAccelEngineRegistry::instance().create(getAccelType(custom_params),
                                                          std::forward<Args>(args)...);
@@ -83,13 +76,13 @@ createObjEngineImpl(const nixlBackendInitParams *init_params,
 }
 
 nixlObjEngine::nixlObjEngine(const nixlBackendInitParams *init_params)
-    : nixlBackendEngine(init_params),
+    : nixlBackendEngine(init_params, nixl_backend_capability_t::LOCAL),
       impl_(createObjEngineImpl(init_params)) {}
 
 nixlObjEngine::nixlObjEngine(const nixlBackendInitParams *init_params,
                              std::shared_ptr<iS3Client> s3_client,
                              std::shared_ptr<iS3Client> s3_client_crt)
-    : nixlBackendEngine(init_params),
+    : nixlBackendEngine(init_params, nixl_backend_capability_t::LOCAL),
       impl_(createObjEngineImpl(init_params, s3_client, s3_client_crt)) {}
 
 nixlObjEngine::~nixlObjEngine() = default;

@@ -141,7 +141,8 @@ void test_side_perf(nixlAgent* A1, nixlAgent* A2, nixlBackendH* backend, nixlBac
 
     //should print n_mems number of final descriptors
     extra_params1.notif = "test";
-    status = A1->makeXferReq(NIXL_WRITE, src_side[0], indices, dst_side[0], indices, reqh1, &extra_params1);
+    status = A1->makeXferReq(
+        NIXL_WRITE, *src_side[0], indices, *dst_side[0], indices, reqh1, &extra_params1);
     nixl_exit_on_failure(status, "Failed to make Xfer Req", agent1);
 
     indices.clear();
@@ -149,7 +150,8 @@ void test_side_perf(nixlAgent* A1, nixlAgent* A2, nixlBackendH* backend, nixlBac
         indices.push_back(i);
 
     //should print (n_mems*descs_per_mem/2) number of final descriptors
-    status = A1->makeXferReq(NIXL_WRITE, src_side[0], indices, dst_side[0], indices, reqh2, &extra_params1);
+    status = A1->makeXferReq(
+        NIXL_WRITE, *src_side[0], indices, *dst_side[0], indices, reqh2, &extra_params1);
     nixl_exit_on_failure(status, "Failed to make Xfer Req", agent1);
 
     status = A1->releaseXferReq(reqh1);
@@ -169,6 +171,9 @@ void test_side_perf(nixlAgent* A1, nixlAgent* A2, nixlBackendH* backend, nixlBac
         status = A1->releasedDlistH(dst_side[i]);
         nixl_exit_on_failure(status, "Failed to release dst Dlist handle", agent1);
     }
+
+    status = A1->invalidateRemoteMD(agent2);
+    nixl_exit_on_failure(status, "Failed to invalidate remote MD", agent1);
 
     free(src_buf);
     free(dst_buf);
@@ -326,7 +331,8 @@ nixl_status_t partialMdTest(nixlAgent* A1, nixlAgent* A2, nixlBackendH* backend1
     extra_params1.notif = "partialMdTest_notification";
 
     // Create and post the transfer request
-    status = A1->makeXferReq(NIXL_WRITE, src_side, indices, dst_side, indices, req, &extra_params1);
+    status =
+        A1->makeXferReq(NIXL_WRITE, *src_side, indices, *dst_side, indices, req, &extra_params1);
     nixl_exit_on_failure(status, "Failed to make xfer req", agent1);
     nixl_status_t xfer_status = A1->postXferReq(req);
 
@@ -359,6 +365,9 @@ nixl_status_t partialMdTest(nixlAgent* A1, nixlAgent* A2, nixlBackendH* backend1
         status = A2->deregisterMem(dst_mem_lists[update], &extra_params2);
         nixl_exit_on_failure(status, "Failed to deregister memory", agent2);
     }
+
+    status = A1->invalidateRemoteMD(agent2);
+    nixl_exit_on_failure(status, "Failed to invalidate remote MD", agent1);
 
     // Free allocated memory
     for (int update_idx = 0; update_idx < NUM_UPDATES; update_idx++) {
@@ -454,7 +463,8 @@ nixl_status_t sideXferTest(nixlAgent* A1, nixlAgent* A2, nixlXferReqH* src_handl
     nixlXferReqH *req1, *req2, *req3;
 
     //write first half of src_bufs to dst_bufs
-    status = A1->makeXferReq(NIXL_WRITE, src_side, indices1, dst_side, indices1, req1, &extra_params1);
+    status =
+        A1->makeXferReq(NIXL_WRITE, *src_side, indices1, *dst_side, indices1, req1, &extra_params1);
     nixl_exit_on_failure(status, "Failed to make xfer req", agent1);
     nixl_status_t xfer_status = A1->postXferReq(req1);
 
@@ -471,7 +481,8 @@ nixl_status_t sideXferTest(nixlAgent* A1, nixlAgent* A2, nixlXferReqH* src_handl
     std::cout << "transfer 1 done\n";
 
     //read first half of dst_bufs back to second half of src_bufs
-    status = A1->makeXferReq(NIXL_READ, src_side, indices2, dst_side, indices1, req2, &extra_params1);
+    status =
+        A1->makeXferReq(NIXL_READ, *src_side, indices2, *dst_side, indices1, req2, &extra_params1);
     nixl_exit_on_failure(status, "Failed to make xfer req", agent1);
     xfer_status = A1->postXferReq(req2);
 
@@ -488,7 +499,8 @@ nixl_status_t sideXferTest(nixlAgent* A1, nixlAgent* A2, nixlXferReqH* src_handl
     std::cout << "transfer 2 done\n";
 
     //write second half of src_bufs to dst_bufs
-    status = A1->makeXferReq(NIXL_WRITE, src_side, indices2, dst_side, indices2, req3, &extra_params1);
+    status =
+        A1->makeXferReq(NIXL_WRITE, *src_side, indices2, *dst_side, indices2, req3, &extra_params1);
     nixl_exit_on_failure(status, "Failed to make xfer req", agent1);
     xfer_status = A1->postXferReq(req3);
 

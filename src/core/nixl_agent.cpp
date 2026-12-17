@@ -15,36 +15,219 @@
  * limitations under the License.
  */
 
-#include <iostream>
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <chrono>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <set>
-
-#include <absl/strings/ascii.h>
-#include <absl/strings/str_split.h>
+#include <span>
+#include <utility>
 
 #include "nixl.h"
+#include "nixl_monitor_impl.h"
 #include "serdes/serdes.h"
 #include "backend/backend_engine.h"
 #include "transfer_request.h"
 #include "agent_data.h"
+#include "nixl_md_manager.h"
 #include "plugin_manager.h"
+#include "notif_dispatcher.h"
 #include "common/configuration.h"
 #include "common/nixl_log.h"
 #include "common/operators.h"
 #include "common/hw_info.h"
 #include "telemetry.h"
 #include "telemetry_event.h"
-#include "tracing/trace.h"
-#include "tracing/trace_macros.h"
+#include "tracing/api/backend_trace_sinks.h"
+
+using nixl::trace::AttributeKey;
+using nixl::trace::Record;
 
 namespace {
 
 const std::vector<std::vector<std::string>> illegal_plugin_combinations = {
     {"GDS", "GDS_MT"},
 };
+
+// One continuation bit per index pair: set when both indices grow by one from the pair before.
+// Filled on the stack one chunk of pairs at a time.
+class nixlContinuationBitmap {
+public:
+    nixlContinuationBitmap(const unsigned *local, const unsigned *remote, size_t count) noexcept
+        : local_(local),
+          remote_(remote),
+          count_(count) {}
+
+    // Number of consecutive pairs from `pair` with a continuation bit, at most `limit`.
+    size_t
+    countContinuations(size_t pair, size_t limit) noexcept {
+        size_t count = 0;
+        while (count < limit) {
+            const size_t next = pair + count;
+            if (next >= chunkEnd_) {
+                fillChunk(next);
+            }
+            const size_t in_chunk = std::min(limit - count, chunkEnd_ - next);
+            const size_t continued = countInChunk(next, in_chunk);
+            count += continued;
+            if (continued < in_chunk) {
+                break;
+            }
+        }
+        return count;
+    }
+
+private:
+    static constexpr size_t chunkPairs = 8192;
+    static constexpr size_t wordBits = 64;
+    static constexpr size_t halfBits = wordBits / 2;
+
+    static bool
+    isContinuation(const unsigned *local, const unsigned *remote, size_t pair) noexcept {
+        return (local[pair] - local[pair - 1] == 1) & (remote[pair] - remote[pair - 1] == 1);
+    }
+
+    // Continuation bits of half a word of pairs
+    static unsigned
+    continuationBits(const unsigned *local, const unsigned *remote, size_t first) noexcept {
+        // The vectorizer cannot form 1u << lane on its own.
+        static constexpr auto lane_bits = [] {
+            std::array<unsigned, halfBits> bits{};
+            for (unsigned lane = 0; lane < halfBits; ++lane) {
+                bits[lane] = 1u << lane;
+            }
+            return bits;
+        }();
+
+        unsigned bits = 0;
+        for (unsigned lane = 0; lane < halfBits; ++lane) {
+            bits += (lane_bits[lane]) & (0u - isContinuation(local, remote, first + lane));
+        }
+        return bits;
+    }
+
+    void
+    fillChunk(size_t first) noexcept {
+        chunkFirst_ = first;
+        chunkEnd_ = std::min(first + chunkPairs, count_);
+        for (size_t i = 0; first < chunkEnd_; ++i, first += wordBits) {
+            if (first + wordBits <= count_) {
+                const uint64_t high = continuationBits(local_, remote_, first + halfBits);
+                words_[i] = continuationBits(local_, remote_, first) | high << halfBits;
+            } else {
+                words_[i] = 0;
+                for (size_t pair = first; pair < count_; ++pair) {
+                    if (isContinuation(local_, remote_, pair)) {
+                        words_[i] |= uint64_t{1} << (pair - first);
+                    }
+                }
+            }
+        }
+    }
+
+    // Consecutive continuation bits from `pair` inside the chunk, at most `limit`.
+    size_t
+    countInChunk(size_t pair, size_t limit) const noexcept {
+        const size_t first_bit = pair - chunkFirst_;
+        size_t ones = std::countr_one(words_[first_bit / wordBits] >> (first_bit % wordBits));
+        size_t count = ones;
+        // The run continues into the next word while it reaches a word boundary.
+        while (ones > 0 && count < limit && (first_bit + count) % wordBits == 0) {
+            ones = std::countr_one(words_[(first_bit + count) / wordBits]);
+            count += ones;
+        }
+        return std::min(count, limit);
+    }
+
+    const unsigned *local_;
+    const unsigned *remote_;
+    size_t count_;
+    uint64_t words_[chunkPairs / wordBits];
+    size_t chunkFirst_ = 0;
+    size_t chunkEnd_ = 0;
+};
+
+// Builds the transfer descriptors, merging consecutive pairs inside dense stride runs.
+// Inlined or IPA-cloned into its single caller, the merge loop gets slower code.
+[[gnu::noinline, gnu::noclone]] nixl_status_t
+mergeIndices(const nixl_meta_stride_dlist_t &local_descs,
+             const nixl_meta_stride_dlist_t &remote_descs,
+             std::span<const int> local_indices,
+             std::span<const int> remote_indices,
+             bool skip_desc_merge,
+             nixl_meta_dlist_t &initiator_descs,
+             nixl_meta_dlist_t &target_descs,
+             size_t &total_bytes) {
+    const size_t desc_count = local_indices.size();
+    // Compared as unsigned, so that the difference of two indices wraps instead of overflowing.
+    auto local = reinterpret_cast<const unsigned *>(local_indices.data());
+    auto remote = reinterpret_cast<const unsigned *>(remote_indices.data());
+    const size_t local_size = local_descs.flatSize();
+    const size_t remote_size = remote_descs.flatSize();
+    // Ceiling division so that find()'s first probe (flat_idx / run_size) can never exceed
+    // the last run index, letting find() skip a bounds clamp on its hot path.
+    const size_t local_run_size =
+        (local_size + local_descs.descCount() - 1) / local_descs.descCount();
+    const size_t remote_run_size =
+        (remote_size + remote_descs.descCount() - 1) / remote_descs.descCount();
+
+    // Cached stride runs; the first pair leaves the empty run.
+    const nixlMetaStrideDesc empty_run;
+    const nixlMetaStrideDesc *local_run = &empty_run;
+    const nixlMetaStrideDesc *remote_run = &empty_run;
+    bool dense = false;
+    nixlContinuationBitmap bitmap(local, remote, desc_count);
+
+    size_t seq_count = 1;
+    for (size_t i = 0; i < desc_count; i += seq_count) {
+        // A negative index becomes a huge one and fails the range check.
+        const size_t local_idx = local_indices[i];
+        const size_t remote_idx = remote_indices[i];
+
+        // The checks run only when a pair leaves the cached runs; inside them an index is valid.
+        if (local_idx - local_run->start_idx >= local_run->count ||
+            remote_idx - remote_run->start_idx >= remote_run->count) [[unlikely]] {
+            if (local_idx >= local_size) {
+                NIXL_ERROR_FUNC << "local index out of range at index " << i << " with value "
+                                << local_indices[i];
+                return NIXL_ERR_INVALID_PARAM;
+            }
+            if (remote_idx >= remote_size) {
+                NIXL_ERROR_FUNC << "remote index out of range at index " << i << " with value "
+                                << remote_indices[i];
+                return NIXL_ERR_INVALID_PARAM;
+            }
+            local_run = &local_descs.find(local_idx, local_run_size);
+            remote_run = &remote_descs.find(remote_idx, remote_run_size);
+            if (local_run->len != remote_run->len) {
+                NIXL_ERROR_FUNC << "length mismatch at index " << i << " with local index "
+                                << local_indices[i] << " and remote index " << remote_indices[i];
+                return NIXL_ERR_INVALID_PARAM;
+            }
+            // Merge only dense strides
+            dense = !skip_desc_merge && local_run->stride == local_run->len &&
+                local_run->stride == remote_run->stride;
+        }
+
+        seq_count = 1;
+        if (dense) [[likely]] {
+            const size_t cap =
+                std::min(std::min(local_run->start_idx + local_run->count - local_idx,
+                                  remote_run->start_idx + remote_run->count - remote_idx),
+                         desc_count - i);
+            seq_count += bitmap.countContinuations(i + 1, cap - 1);
+        }
+
+        local_run->getMetaDesc(initiator_descs.emplace(), local_idx, seq_count);
+        remote_run->getMetaDesc(target_descs.emplace(), remote_idx, seq_count);
+        total_bytes += local_run->len * seq_count;
+    }
+    return NIXL_SUCCESS;
+}
 
 } // namespace
 
@@ -64,12 +247,12 @@ nixlXferReqH::nixlXferReqH(const std::string &remote_agent,
                            const nixl_xfer_op_t backend_op,
                            const nixl_mem_t local_type,
                            const nixl_mem_t remote_type,
-                           const uint64_t remote_generation,
-                           const size_t desc_count)
+                           const size_t desc_count,
+                           std::shared_ptr<nixlRemoteSection> remote_section_ref)
     : initiatorDescs(local_type),
       targetDescs(remote_type),
       remoteAgent(remote_agent),
-      remoteGeneration_(remote_generation),
+      remoteSection(std::move(remote_section_ref)),
       backendOp(backend_op) {
     initiatorDescs.reserve(desc_count);
     targetDescs.reserve(desc_count);
@@ -102,90 +285,105 @@ nixlXferReqH::updateRequestStats(nixlTelemetry *telemetry_pub,
                << duration.count() << "us.";
 }
 
-nixlDlistH::nixlDlistH(const std::string &remote_agent, descs_t &&descs)
+nixlDlistH::nixlDlistH(const std::string &remote_agent,
+                       descs_t &&descs,
+                       const nixl_remote_section_weak_t &remote_section_ref)
     : remoteAgent(remote_agent),
-      descs(std::move(descs)) {}
+      descs(std::move(descs)),
+      remoteSectionRef(remote_section_ref) {}
 
 /*** nixlAgentData constructor/destructor, as part of nixlAgent's ***/
 
-namespace nixl::trace {
-
-// True when the process runs under Nsight Systems: nsys injects
-// NVTX_INJECTION64_PATH into the profiled process's environment (its presence
-// means "running under nsys", not merely that nsys is installed).
-[[nodiscard]] bool
-runningUnderNsys() {
-    return nixl::config::checkExistence("NVTX_INJECTION64_PATH");
-}
-
-// Backend-selection policy for the agent-wiring layer (kept out of the
-// backend-agnostic facade so nsys/NVTX specifics never reach makeTracer()).
-// Running under nsys auto-enables NVTX *in addition to* any explicitly requested
-// backends; a set-but-empty NIXL_TRACE_BACKENDS is a hard "off" that beats it.
-[[nodiscard]] std::vector<std::string>
-resolveTraceBackends(const std::optional<std::string> &explicit_spec, bool under_nsys) {
-    std::set<std::string> backends;
-    bool explicit_off = false;
-    if (explicit_spec) {
-        // Trim entries so a padded value like "chakra, nvtx" matches backend
-        // names; the set dedups them.
-        for (const absl::string_view raw : absl::StrSplit(*explicit_spec, ',')) {
-            const absl::string_view name = absl::StripAsciiWhitespace(raw);
-            if (!name.empty()) {
-                backends.emplace(name);
-            }
-        }
-        // Set-but-empty (or all-blank) is an explicit "off" that must beat the
-        // nsys auto-enable below.
-        explicit_off = backends.empty();
-    }
-
-    if (under_nsys && !explicit_off) {
-        backends.emplace("nvtx");
-    }
-    return {backends.begin(), backends.end()};
-}
-
-} // namespace nixl::trace
-
 namespace {
 
-[[nodiscard]] bool
-detectEtcd() {
-#if HAVE_ETCD
-    return nixl::config::checkExistence("NIXL_ETCD_ENDPOINTS");
-#else
-    return false;
-#endif
-}
-
-// The comm thread (used for etcd or listen-based metadata exchange) shares
-// agent data structures (remoteSections_, remoteBackends_, …) with the caller.
-// SYNC_NONE would leave those accesses unprotected, so upgrade to STRICT.
+// A metadata backend thread shares agent data structures (remoteSections_,
+// remoteBackends_, …) with the caller. SYNC_NONE performs no locking at all, so
+// it is the one mode that would leave those accesses unprotected; RW and STRICT
+// are both real locking and need no upgrade.
 [[nodiscard]] nixl_thread_sync_t
-effectiveSyncMode(nixl_thread_sync_t requested, bool needs_comm_thread) {
-    if (needs_comm_thread && (requested == nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE)) {
+effectiveSyncMode(nixl_thread_sync_t requested, bool uses_thread) {
+    if (uses_thread && (requested == nixl_thread_sync_t::NIXL_THREAD_SYNC_NONE)) {
         NIXL_INFO << "syncMode upgraded from NONE to STRICT "
-                     "because a communication thread will be started";
+                     "because a metadata backend thread will be started";
         return nixl_thread_sync_t::NIXL_THREAD_SYNC_STRICT;
     }
     return requested;
 }
 
-// Build the agent's composite tracer. Backend selection follows
-// nixl::trace::resolveTraceBackends (explicit NIXL_TRACE_BACKENDS wins; unset +
-// running under nsys auto-enables NVTX). Returns null when nothing resolves, so
-// the agent can hold the result in a const member and call sites take the no-op
-// branch.
-[[nodiscard]] std::unique_ptr<nixl::trace::Tracer>
-makeAgentTracer(const std::string &name) {
-    const auto trace_env = nixl::config::getValueOptional<std::string>("NIXL_TRACE_BACKENDS");
-    auto requested_backends =
-        nixl::trace::resolveTraceBackends(trace_env, nixl::trace::runningUnderNsys());
-    if (requested_backends.empty()) {
+// The settings the manager and its backends need, taken at construction so they
+// never reach back into the agent for configuration.
+[[nodiscard]] nixlMDConfig
+makeMDConfig(const nixlAgentConfig &config) {
+    // lthrDelay is a public uint64_t of microseconds and cannot change without
+    // an ABI break, so this is the one place the unit is reattached by hand.
+    return {config.useListenThread,
+            config.listenPort,
+            config.etcdWatchTimeout,
+            std::chrono::microseconds(config.lthrDelay)};
+}
+
+template<typename... Args>
+[[nodiscard]] std::unique_ptr<nixlXferReqH>
+makeRequest(nixl::trace::Tracer *tracer, const nixl_opt_args_t *extra_params, Args &&...args) {
+    const nixl::trace::CallScope call(tracer, extra_params);
+    return std::make_unique<nixlXferReqH>(std::forward<Args>(args)...);
+}
+
+[[nodiscard]] nixl_status_t
+setNotif(const nixlBackendEngine &engine,
+         const nixl_opt_args_t *extra_params,
+         nixl_opt_b_args_t &opt_args) {
+    if (extra_params != nullptr) {
+        if (extra_params->notif) {
+            opt_args.notifMsg = *extra_params->notif;
+            opt_args.hasNotif = true;
+        } else if (extra_params->hasNotif) {
+            opt_args.notifMsg = extra_params->notifMsg;
+            opt_args.hasNotif = true;
+        }
+    }
+
+    if (opt_args.hasNotif && !engine.supportsNotif()) {
+        NIXL_ERROR << "the selected backend '" << engine.getType()
+                   << "' does not support notifications";
+        return NIXL_ERR_BACKEND;
+    }
+
+    return NIXL_SUCCESS;
+}
+
+void
+setTraceArgs(const nixl::trace::TraceIdentity &identity, nixl_opt_b_args_t &opt_args) noexcept {
+    if (identity.context.sampled()) {
+        opt_args.traceContext = &identity.context;
+        opt_args.traceRequestId = *identity.requestId;
+        opt_args.traceExecution = identity.execution;
+    }
+}
+
+[[nodiscard]] nixlBackendEngine *
+findBackend(const nixlDlistH &local_side,
+            const nixlDlistH &remote_side,
+            const nixl_opt_args_t *extra_params) {
+    if (extra_params && !extra_params->backends.empty()) {
+        for (const auto &elm : extra_params->backends) {
+            nixlBackendEngine *backend = elm->getEngine();
+            if (local_side.descs.contains(backend) && remote_side.descs.contains(backend)) {
+                return backend;
+            }
+        }
+
         return nullptr;
     }
-    return nixl::trace::makeTracer(nixl::trace::TracerConfig{name, std::move(requested_backends)});
+
+    for (const auto &elm : local_side.descs) {
+        if (remote_side.descs.contains(elm.first) &&
+            !elm.first->supportsCapability(nixl_backend_capability_t::TRANSFORM)) {
+            return elm.first;
+        }
+    }
+
+    return nullptr;
 }
 
 } // namespace
@@ -193,15 +391,14 @@ makeAgentTracer(const std::string &name) {
 nixlAgentData::nixlAgentData(const std::string &name, const nixlAgentConfig &config)
     : name_(name),
       config_(config),
-      useEtcd_(detectEtcd()),
-      needsCommThread_(useEtcd_ || config.useListenThread),
-      lock(effectiveSyncMode(config.syncMode, needsCommThread_)),
-      tracer_(makeAgentTracer(name)) {
-#if HAVE_ETCD
-    NIXL_DEBUG << "NIXL ETCD is " << (useEtcd_ ? "enabled" : "disabled");
-#else
-    NIXL_DEBUG << "NIXL ETCD is excluded";
-#endif
+      // The manager is the single metadata path, built unconditionally so the
+      // public methods can delegate without a fallback. It selects its backends
+      // from the environment (P2P plus an optional name-addressed backend).
+      md_(*this, makeMDConfig(config)),
+      // Each backend decides whether it runs a thread, and such a thread shares
+      // agent state - so they also decide the effective sync mode.
+      lock(effectiveSyncMode(config.syncMode, md_.usesThread())),
+      tracer_(nixl::trace::makeAgentTracer(name)) {
     if (name.empty()) {
         throw std::invalid_argument("Agent needs a non-empty name");
     }
@@ -220,60 +417,24 @@ nixlAgentData::nixlAgentData(const std::string &name, const nixlAgentConfig &con
     } else if (config.captureTelemetry) {
         telemetry_ = nixlTelemetry::create(name);
     }
+
+    // Last statement: a metadata backend thread sees the agent data object
+    // through nixlMetadataContext, so everything it can reach is now built, and
+    // nothing after this point can throw while those threads run.
+    md_.start();
+}
+
+nixlAgentData::~nixlAgentData() {
+    // Runs before any member is destroyed, so no metadata backend thread can
+    // still be in the caches below.
+    md_.stop();
 }
 
 /*** nixlAgent implementation ***/
-nixlAgent::nixlAgent(const std::string &name, const nixlAgentConfig &cfg) :
-    data(std::make_unique<nixlAgentData>(name, cfg))
-{
-    if(cfg.useListenThread) {
-        data->listener = std::make_unique<nixlMDStreamListener>(cfg.listenPort);
-        data->listener->setupListener(); // throws on bind/listen failure
-    }
+nixlAgent::nixlAgent(const std::string &name, const nixlAgentConfig &cfg)
+    : data(std::make_unique<nixlAgentData>(name, cfg)) {}
 
-    if (data->needsCommThread_) {
-        data->commThreadStop = false;
-        data->agentShutdown = false;
-        data->commThread = std::thread(&nixlAgentData::commWorker, data.get(), std::ref(*this));
-    }
-}
-
-nixlAgent::~nixlAgent() {
-    if (data->needsCommThread_) {
-        data->agentShutdown = true;
-        // commQueue is guarded by commLock (see enqueueCommWork/getCommWork);
-        // take the lock for the drain check to avoid racing the comm thread.
-        while (true) {
-            {
-                const std::lock_guard<std::mutex> lock(data->commLock);
-                if (data->commQueue.empty()) {
-                    break;
-                }
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-
-        data->commThreadStop = true;
-        if(data->commThread.joinable()) data->commThread.join();
-
-        try {
-            if (data->commThreadException_) {
-                std::rethrow_exception(data->commThreadException_);
-            }
-        }
-        catch (const std::exception &e) {
-            NIXL_WARN << "Communication thread has thrown an exception: " << e.what();
-        }
-
-        // Close remaining connections from comm thread
-        for (auto &[remote, fd] : data->remoteSockets) {
-            shutdown(fd, SHUT_RDWR);
-            close(fd);
-        }
-
-        data->listener.reset();
-    }
-}
+nixlAgent::~nixlAgent() = default;
 
 nixl_status_t
 nixlAgent::getAvailPlugins (std::vector<nixl_backend_t> &plugins) {
@@ -289,34 +450,8 @@ nixlAgent::getPluginParams (const nixl_backend_t &type,
 
     // TODO: unify to uppercase/lowercase and do ltrim/rtrim for type
 
-    // First try to get options from a loaded plugin
-    auto& plugin_manager = nixlPluginManager::getInstance();
-    auto plugin_handle = plugin_manager.getBackendPlugin(type);
-
-    if (plugin_handle) {
-      // If the plugin is already loaded, get options directly
-        params = plugin_handle->getBackendOptions();
-        mems   = plugin_handle->getBackendMems();
-        return NIXL_SUCCESS;
-    }
-
-    // If plugin isn't loaded yet, try to load it temporarily
-    plugin_handle = plugin_manager.loadBackendPlugin(type);
-    if (plugin_handle) {
-        params = plugin_handle->getBackendOptions();
-        mems   = plugin_handle->getBackendMems();
-
-        NIXL_LOCK_GUARD(data->lock);
-
-        // We don't keep the plugin loaded if we didn't have it before
-        if (data->backendEngines_.count(type) == 0) {
-            plugin_manager.unloadBackendPlugin(type);
-        }
-        return NIXL_SUCCESS;
-    }
-
-    NIXL_ERROR_FUNC << "backend '" << type << "' not found";
-    return NIXL_ERR_NOT_FOUND;
+    auto &plugin_manager = nixlPluginManager::getInstance();
+    return plugin_manager.getBackendParams(type, mems, params);
 }
 
 nixl_status_t
@@ -329,9 +464,20 @@ nixlAgent::getBackendParams (const nixlBackendH* backend,
     }
 
     NIXL_LOCK_GUARD(data->lock);
-    mems   = backend->engine->getSupportedMems();
-    params = backend->engine->getCustomParams();
+    mems = backend->getEngine()->getSupportedMems();
+    params = backend->getEngine()->getCustomParams();
     return NIXL_SUCCESS;
+}
+
+nixl_backend_capability_t
+nixlAgent::getBackendCapabilities(const nixlBackendH *backend) const {
+    if (!backend) {
+        NIXL_ERROR_FUNC << "backend handle is not provided";
+        return nixl_backend_capability_t::NONE;
+    }
+
+    NIXL_SHARED_LOCK_GUARD(data->lock);
+    return backend->getEngine()->getCapabilities();
 }
 
 void
@@ -353,6 +499,7 @@ nixlAgentData::warnAboutEfaHardwareMismatch() {
     }
 }
 
+/** Create and register a backend engine. */
 nixl_status_t
 nixlAgent::createBackend(const nixl_backend_t &type,
                          const nixl_b_params_t &params,
@@ -363,6 +510,11 @@ nixlAgent::createBackend(const nixl_backend_t &type,
     if (data->backendEngines_.count(type) != 0) {
         NIXL_ERROR_FUNC << "backend already created for type '" << type << "'";
         return NIXL_ERR_INVALID_PARAM;
+    }
+
+    if (data->backendIds_.full()) {
+        NIXL_ERROR_FUNC << "maximum number of backends per agent (64) reached";
+        return NIXL_ERR_BACKEND;
     }
 
     // Check if the plugin is in an illegal combination with another plugin backend already created
@@ -387,6 +539,11 @@ nixlAgent::createBackend(const nixl_backend_t &type,
     init_params.pthrDelay = data->config_.pthrDelay;
     init_params.syncMode = data->config_.syncMode;
     init_params.enableTelemetry_ = (data->telemetry_ != nullptr);
+    init_params.notifSink = &data->notifDispatcher_;
+
+    auto trace_sink =
+        data->backendTraceSinks_.makeSink(data->tracer(), type, data->telemetry_.get());
+    init_params.traceSink = trace_sink.get();
 
     // First, try to load the backend as a plugin
     auto& plugin_manager = nixlPluginManager::getInstance();
@@ -443,18 +600,27 @@ nixlAgent::createBackend(const nixl_backend_t &type,
         data->memToBackend[elm].push_back(backend.get());
     }
 
+    if (backend->supportsNotif() &&
+        !backend->supportsCapability(nixl_backend_capability_t::NOTIF_CALLBACK) &&
+        data->notifDispatcher_.hasRegistrations()) {
+        NIXL_WARN << "Backend '" << type << "' of agent '" << data->name_
+                  << "' does not support notification callbacks; its notifications are "
+                     "only available through getNotifs()";
+    }
+
     if (backend->supportsRemote()) {
         data->notifEngines.push_back(backend.get());
         data->connMd_[type] = conn_info;
     }
 
-    // TODO: Simplify, e.g. by making nixlBackendH's c'tor public?
-    std::unique_ptr<nixlBackendH> bknd_temp(new nixlBackendH(backend.get()));
-    const auto [it, inserted] = data->backendHandles_.try_emplace(type, std::move(bknd_temp));
+    const auto [it, inserted] =
+        data->backendHandles_.try_emplace(type, std::make_unique<nixlBackendH>(backend.get()));
     NIXL_ASSERT(inserted);
     bknd_hndl = it->second.get();
 
+    data->backendTraceSinks_.adopt(type, std::move(trace_sink), *backend);
     data->backendEngines_.try_emplace(type, std::move(backend));
+    data->backendIds_.add(data->backendEngines_[type].get());
 
     // TODO: Check if backend supports ProgThread
     //       when threading is in agent
@@ -474,15 +640,14 @@ nixlAgent::queryMem(const nixl_reg_dlist_t &descs,
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    return extra_params->backends[0]->engine->queryMem(descs, resp);
+    return extra_params->backends[0]->getEngine()->queryMem(descs, resp);
 }
 
 nixl_status_t
 nixlAgent::registerMem(const nixl_reg_dlist_t &descs,
                        const nixl_opt_args_t* extra_params) {
     NIXL_TRACE_SCOPE(
-        trace_span, data->tracer_.get(), "nixl::registerMem", nixl::trace::Kind::MemoryW);
-    NIXL_TRACE_ATTR(trace_span, "mem_type", static_cast<std::int64_t>(descs.getType()));
+        span, data->tracer(), Record::RegisterMem, {AttributeKey::MemType, descs.getType()});
 
     backend_list_t* backend_list;
     unsigned int    count = 0;
@@ -500,7 +665,7 @@ nixlAgent::registerMem(const nixl_reg_dlist_t &descs,
     } else {
         backend_list = new backend_list_t();
         for (auto & elm : extra_params->backends)
-            backend_list->push_back(elm->engine);
+            backend_list->push_back(elm->getEngine());
     }
 
     // Best effort, if at least one succeeds NIXL_SUCCESS is returned
@@ -512,10 +677,10 @@ nixlAgent::registerMem(const nixl_reg_dlist_t &descs,
         nixl_status_t ret = data->localSection_.addDescList(descs, backend, sec_descs);
         if (ret == NIXL_SUCCESS) {
             if (backend->supportsLocal()) {
-                const auto [it, inserted] =
-                    data->remoteSections_.try_emplace(data->name_, data->name_);
+                const auto [it, inserted] = data->remoteSections_.try_emplace(
+                    data->name_, std::make_shared<nixlRemoteSection>(data->name_));
 
-                ret = it->second.loadLocalData(std::move(sec_descs), backend);
+                ret = it->second->loadLocalData(std::move(sec_descs), backend);
                 if (ret == NIXL_SUCCESS) {
                     count++;
                 } else {
@@ -550,8 +715,7 @@ nixl_status_t
 nixlAgent::deregisterMem(const nixl_reg_dlist_t &descs,
                          const nixl_opt_args_t* extra_params) {
     NIXL_TRACE_SCOPE(
-        trace_span, data->tracer_.get(), "nixl::deregisterMem", nixl::trace::Kind::Generic);
-    NIXL_TRACE_ATTR(trace_span, "mem_type", static_cast<std::int64_t>(descs.getType()));
+        span, data->tracer(), Record::DeregisterMem, {AttributeKey::MemType, descs.getType()});
 
     backend_set_t backend_set;
     nixl_status_t bad_ret = NIXL_SUCCESS;
@@ -567,7 +731,7 @@ nixlAgent::deregisterMem(const nixl_reg_dlist_t &descs,
         backend_set = *avail_backends;
     } else {
         for (auto & elm : extra_params->backends)
-            backend_set.insert(elm->engine);
+            backend_set.insert(elm->getEngine());
     }
 
     // Doing best effort, and returning err if any
@@ -575,7 +739,7 @@ nixlAgent::deregisterMem(const nixl_reg_dlist_t &descs,
         if (backend->supportsLocal()) {
             const auto it = data->remoteSections_.find(data->name_);
             if (it != data->remoteSections_.end()) {
-                it->second.removeLocalData(descs, *backend);
+                it->second->removeLocalData(descs, *backend);
             }
         }
 
@@ -603,8 +767,7 @@ nixl_status_t
 nixlAgent::makeConnection(const std::string &remote_agent,
                           const nixl_opt_args_t* extra_params) {
     NIXL_TRACE_SCOPE(
-        trace_span, data->tracer_.get(), "nixl::makeConnection", nixl::trace::Kind::Generic);
-    NIXL_TRACE_ATTR(trace_span, "remote_agent", std::string_view{remote_agent});
+        span, data->tracer(), Record::MakeConnection, {AttributeKey::RemoteAgent, remote_agent});
 
     std::set<nixl_backend_t> backend_set;
     int count = 0;
@@ -625,7 +788,7 @@ nixlAgent::makeConnection(const std::string &remote_agent,
             backend_set.insert(r_bknd);
     } else {
         for (auto & elm : extra_params->backends)
-            backend_set.insert(elm->engine->getType());
+            backend_set.insert(elm->getEngine()->getType());
     }
 
     // For now trying to make all the connections, can become best effort,
@@ -656,41 +819,42 @@ nixlAgent::makeConnection(const std::string &remote_agent,
     return NIXL_SUCCESS;
 }
 
+template<class dlist_t>
 nixl_status_t
-nixlAgent::prepXferDlist (const std::string &agent_name,
-                          const nixl_xfer_dlist_t &descs,
-                          nixlDlistH* &dlist_hndl,
-                          const nixl_opt_args_t* extra_params) const {
+nixlAgentData::prepXferDlist(const std::string &agent_name,
+                             const dlist_t &descs,
+                             nixlDlistH *&dlist_hndl,
+                             const nixl_opt_args_t *extra_params) {
 
     // Using a set as order is not important to revert the operation
     backend_set_t *backend_set;
     const bool init_side = (agent_name == NIXL_INIT_AGENT);
 
-    NIXL_SHARED_LOCK_GUARD(data->lock);
+    NIXL_SHARED_LOCK_GUARD(lock);
     // When central KV is supported, still it should return error,
     // just we can add a call to fetchRemoteMD for next time
-    const auto rem_sec_it = data->remoteSections_.find(agent_name);
-    if (!init_side && (data->remoteSections_.end() == rem_sec_it)) {
+    const auto rem_sec_it = remoteSections_.find(agent_name);
+    if (!init_side && (remoteSections_.end() == rem_sec_it)) {
         NIXL_ERROR_FUNC << "metadata for remote agent '" << agent_name << "' not found";
-        data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
+        addErrorTelemetry(NIXL_ERR_NOT_FOUND);
         return NIXL_ERR_NOT_FOUND;
     }
 
-    nixlMemSection &section = init_side ? static_cast<nixlMemSection &>(data->localSection_) :
-                                          static_cast<nixlMemSection &>(rem_sec_it->second);
+    nixlMemSection &section = init_side ? static_cast<nixlMemSection &>(localSection_) :
+                                          static_cast<nixlMemSection &>(*rem_sec_it->second);
 
     if (!extra_params || (extra_params->backends.size() == 0)) {
         backend_set = section.queryBackends(descs.getType());
 
         if (!backend_set || backend_set->empty()) {
             NIXL_ERROR_FUNC << "no available backends for mem type '" << descs.getType() << "'";
-            data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
+            addErrorTelemetry(NIXL_ERR_NOT_FOUND);
             return NIXL_ERR_NOT_FOUND;
         }
     } else {
         backend_set = new backend_set_t();
         for (auto &elm : extra_params->backends) {
-            backend_set->insert(elm->engine);
+            backend_set->insert(elm->getEngine());
         }
     }
 
@@ -699,12 +863,13 @@ nixlAgent::prepXferDlist (const std::string &agent_name,
     nixlDlistH::descs_t dlists;
 
     for (const auto &backend : *backend_set) {
-        nixl_stride_dlist_t dlist(descs.getType());
+        nixl_meta_stride_dlist_t dlist(descs.getType());
         if (section.populate(descs, backend, dlist) == NIXL_SUCCESS) {
             NIXL_DEBUG << "backend " << backend->getType() << ": prepared " << descs.descCount()
                        << " descriptors into " << dlist.descCount() << " strides";
 
-            dlists.try_emplace(backend, std::make_unique<nixl_stride_dlist_t>(std::move(dlist)));
+            dlists.try_emplace(backend,
+                               std::make_unique<nixl_meta_stride_dlist_t>(std::move(dlist)));
         }
     }
 
@@ -717,16 +882,42 @@ nixlAgent::prepXferDlist (const std::string &agent_name,
         NIXL_ERROR_FUNC << "failed to prepare the descriptors for any of "
                            "the specified or potential backends for agent '"
                         << agent_name << "'";
-        data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
+        addErrorTelemetry(NIXL_ERR_NOT_FOUND);
         return NIXL_ERR_NOT_FOUND;
     }
 
-    dlist_hndl = new nixlDlistH(agent_name, std::move(dlists));
+    dlist_hndl =
+        new nixlDlistH(agent_name,
+                       std::move(dlists),
+                       init_side ? std::weak_ptr<nixlRemoteSection>() : rem_sec_it->second);
     return NIXL_SUCCESS;
 }
 
 nixl_status_t
+nixlAgent::prepXferDlist(const std::string &agent_name,
+                         const nixl_xfer_dlist_t &descs,
+                         nixlDlistH *&dlist_hndl,
+                         const nixl_opt_args_t *extra_params) const {
+    return data->prepXferDlist(agent_name, descs, dlist_hndl, extra_params);
+}
+
+nixl_status_t
 nixlAgent::prepXferDlist(const nixl_xfer_dlist_t &descs,
+                         nixlDlistH *&dlist_hndl,
+                         const nixl_opt_args_t *extra_params) const {
+    return prepXferDlist(NIXL_INIT_AGENT, descs, dlist_hndl, extra_params);
+}
+
+nixl_status_t
+nixlAgent::prepXferDlist(const std::string &agent_name,
+                         const nixl_stride_dlist_t &descs,
+                         nixlDlistH *&dlist_hndl,
+                         const nixl_opt_args_t *extra_params) const {
+    return data->prepXferDlist(agent_name, descs, dlist_hndl, extra_params);
+}
+
+nixl_status_t
+nixlAgent::prepXferDlist(const nixl_stride_dlist_t &descs,
                          nixlDlistH *&dlist_hndl,
                          const nixl_opt_args_t *extra_params) const {
     return prepXferDlist(NIXL_INIT_AGENT, descs, dlist_hndl, extra_params);
@@ -740,10 +931,30 @@ nixlAgent::makeXferReq (const nixl_xfer_op_t &operation,
                         const std::vector<int> &remote_indices,
                         nixlXferReqH* &req_hndl,
                         const nixl_opt_args_t* extra_params) const {
-    NIXL_TRACE_SCOPE(
-        trace_span, data->tracer_.get(), "nixl::makeXferReq", nixl::trace::Kind::Generic);
-    NIXL_TRACE_ATTR(trace_span, "desc_count", static_cast<std::int64_t>(local_indices.size()));
+    if (!local_side || !remote_side) {
+        NIXL_ERROR_FUNC << "local or remote side handle is null";
+        data->addErrorTelemetry(NIXL_ERR_INVALID_PARAM);
+        req_hndl = nullptr;
+        return NIXL_ERR_INVALID_PARAM;
+    }
 
+    return makeXferReq(operation,
+                       *local_side,
+                       local_indices,
+                       *remote_side,
+                       remote_indices,
+                       req_hndl,
+                       extra_params);
+}
+
+nixl_status_t
+nixlAgent::makeXferReq(nixl_xfer_op_t operation,
+                       const nixlDlistH &local_side,
+                       std::span<const int> local_indices,
+                       const nixlDlistH &remote_side,
+                       std::span<const int> remote_indices,
+                       nixlXferReqH *&req_hndl,
+                       const nixl_opt_args_t *extra_params) const {
     nixl_opt_b_args_t  opt_args;
     nixl_status_t      ret;
     int                desc_count = (int) local_indices.size();
@@ -751,13 +962,7 @@ nixlAgent::makeXferReq (const nixl_xfer_op_t &operation,
 
     req_hndl = nullptr;
 
-    if (!local_side || !remote_side) {
-        NIXL_ERROR_FUNC << "local or remote side handle is null";
-        data->addErrorTelemetry(NIXL_ERR_INVALID_PARAM);
-        return NIXL_ERR_INVALID_PARAM;
-    }
-
-    if ((!local_side->remoteAgent.empty()) || remote_side->remoteAgent.empty()) {
+    if ((!local_side.remoteAgent.empty()) || remote_side.remoteAgent.empty()) {
         NIXL_ERROR_FUNC << "invalid sides (local must be local, remote must be remote)";
         data->addErrorTelemetry(NIXL_ERR_INVALID_PARAM);
         return NIXL_ERR_INVALID_PARAM;
@@ -770,27 +975,7 @@ nixlAgent::makeXferReq (const nixl_xfer_op_t &operation,
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    if (extra_params && extra_params->backends.size() > 0) {
-        for (auto & elm : extra_params->backends) {
-            if ((local_side->descs.count(elm->engine) > 0) &&
-                (remote_side->descs.count(elm->engine) > 0)) {
-                backend = elm->engine;
-                break;
-            }
-        }
-    } else {
-        for (auto & loc_bknd : local_side->descs) {
-            for (auto & rem_bknd : remote_side->descs) {
-                if (loc_bknd.first == rem_bknd.first) {
-                    backend = loc_bknd.first;
-                    break;
-                }
-            }
-            if (backend)
-                break;
-        }
-    }
-
+    backend = findBackend(local_side, remote_side, extra_params);
     if (!backend) {
         NIXL_ERROR_FUNC << "could not find a common backend in the specified or "
                            "available list of backends for the prepped Dlists";
@@ -798,105 +983,60 @@ nixlAgent::makeXferReq (const nixl_xfer_op_t &operation,
     }
 
     if (extra_params) {
-        if (extra_params->notif) {
-            opt_args.notifMsg = *extra_params->notif;
-            opt_args.hasNotif = true;
-        } else if (extra_params->hasNotif) {
-            opt_args.notifMsg = extra_params->notifMsg;
-            opt_args.hasNotif = true;
-        }
+        opt_args.customParam = extra_params->customParam;
     }
 
-    if ((opt_args.hasNotif) && (!backend->supportsNotif())) {
-        NIXL_ERROR_FUNC << "the selected backend '" << backend->getType()
-                        << "' does not support notifications";
-        return NIXL_ERR_BACKEND;
+    const nixl_status_t notif_status = setNotif(*backend, extra_params, opt_args);
+    if (notif_status != NIXL_SUCCESS) {
+        return notif_status;
     }
 
     NIXL_SHARED_LOCK_GUARD(data->lock);
-    // The remote was invalidated in between prepXferDlist and this call
-    const auto rem_sec_it = data->remoteSections_.find(remote_side->remoteAgent);
-    if (rem_sec_it == data->remoteSections_.end()) {
-        NIXL_ERROR_FUNC << "remote agent '" << remote_side->remoteAgent
-                        << "' was invalidated in between prepXferDlist and this call";
+    // The prepped remote dlist snapshot is only valid for the remote registration generation
+    // it was prepared from: reject if that generation was invalidated or replaced since.
+    auto remote_sec_ref = remote_side.remoteSectionRef.lock();
+    if (!remote_sec_ref || !remote_sec_ref->isValid()) {
+        NIXL_ERROR_FUNC << "remote agent '" << remote_side.remoteAgent
+                        << "' was invalidated or re-registered after prepped xfer request "
+                           "creation; prepped descriptor lists must be re-created";
         data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
         return NIXL_ERR_NOT_FOUND;
     }
 
-    const nixl_stride_dlist_t &local_descs = *local_side->descs.at(backend);
-    const nixl_stride_dlist_t &remote_descs = *remote_side->descs.at(backend);
+    const nixl_meta_stride_dlist_t &local_descs = *local_side.descs.at(backend);
+    const nixl_meta_stride_dlist_t &remote_descs = *remote_side.descs.at(backend);
 
     // TODO [Perf]: Avoid heap allocation on the datapath, maybe use a mem pool
 
-    auto handle = std::make_unique<nixlXferReqH>(remote_side->remoteAgent,
-                                                 operation,
-                                                 local_descs.getType(),
-                                                 remote_descs.getType(),
-                                                 rem_sec_it->second.getGeneration(),
-                                                 desc_count);
+    auto handle = makeRequest(data->tracer(),
+                              extra_params,
+                              remote_side.remoteAgent,
+                              operation,
+                              local_descs.getType(),
+                              remote_descs.getType(),
+                              desc_count,
+                              std::move(remote_sec_ref));
+    NIXL_TRACE_REQUEST_SPAN(span,
+                            handle->traceable(),
+                            Record::MakeXferReq,
+                            {AttributeKey::DescCount, local_indices.size()});
 
     size_t total_bytes = 0;
     const bool skip_desc_merge = extra_params && extra_params->skipDescMerge;
-    const size_t local_size = local_descs.flatSize();
-    const size_t remote_size = remote_descs.flatSize();
-    // Ceiling division so that find()'s first probe (flat_idx / run_size) can never exceed
-    // the last run index, letting find() skip a bounds clamp on its hot path.
-    const size_t local_run_size =
-        (local_size + local_descs.descCount() - 1) / local_descs.descCount();
-    const size_t remote_run_size =
-        (remote_size + remote_descs.descCount() - 1) / remote_descs.descCount();
-    size_t seq_count = 1;
-
-    for (size_t i = 0; i < static_cast<size_t>(desc_count); i += seq_count) {
-        const size_t local_idx = static_cast<size_t>(local_indices[i]);
-        const size_t remote_idx = static_cast<size_t>(remote_indices[i]);
-
-        if (local_idx >= local_size) [[unlikely]] {
-            NIXL_ERROR_FUNC << "local index out of range at index " << i << " with value "
-                            << local_indices[i];
-            return NIXL_ERR_INVALID_PARAM;
-        }
-        if (remote_idx >= remote_size) [[unlikely]] {
-            NIXL_ERROR_FUNC << "remote index out of range at index " << i << " with value "
-                            << remote_indices[i];
-            return NIXL_ERR_INVALID_PARAM;
-        }
-
-        // Keep by value to avoid reloads and keep in registers
-        const nixlStrideDesc local_stride = local_descs.find(local_idx, local_run_size);
-        const nixlStrideDesc remote_stride = remote_descs.find(remote_idx, remote_run_size);
-
-        if (local_stride.len != remote_stride.len) [[unlikely]] {
-            NIXL_ERROR_FUNC << "length mismatch at index " << i << " with local index "
-                            << local_indices[i] << " and remote index " << remote_indices[i];
-            return NIXL_ERR_INVALID_PARAM;
-        }
-
-        seq_count = 1;
-        // Merge only dense strides
-        if (!skip_desc_merge && local_stride.stride == local_stride.len &&
-            local_stride.stride == remote_stride.stride) [[likely]] {
-            const size_t cap =
-                std::min(std::min(local_stride.start_idx + local_stride.count - local_idx,
-                                  remote_stride.start_idx + remote_stride.count - remote_idx),
-                         static_cast<size_t>(desc_count) - i);
-
-            auto *local_indices_ptr = reinterpret_cast<const unsigned *>(&local_indices[i]);
-            auto *remote_indices_ptr = reinterpret_cast<const unsigned *>(&remote_indices[i]);
-            while (seq_count < cap && local_indices_ptr[seq_count] == local_idx + seq_count &&
-                   remote_indices_ptr[seq_count] == remote_idx + seq_count) {
-                ++seq_count;
-            }
-        }
-
-        const auto &local_desc =
-            handle->initiatorDescs.emplace(local_stride.getMetaDesc(local_idx, seq_count));
-        handle->targetDescs.emplace(remote_stride.getMetaDesc(remote_idx, seq_count));
-        total_bytes += local_desc.len;
+    ret = mergeIndices(local_descs,
+                       remote_descs,
+                       local_indices,
+                       remote_indices,
+                       skip_desc_merge,
+                       handle->initiatorDescs,
+                       handle->targetDescs,
+                       total_bytes);
+    if (ret != NIXL_SUCCESS) {
+        return ret;
     }
 
-    NIXL_DEBUG << "merged " << desc_count << " indices into " << handle->initiatorDescs.descCount()
-               << " descriptors";
+    NIXL_DEBUG << "makeXfer bytes: " << total_bytes
+               << ", descs: " << handle->initiatorDescs.descCount() << ", indices: " << desc_count;
 
     handle->engine = backend;
     handle->notifMsg = opt_args.notifMsg;
@@ -908,6 +1048,7 @@ nixlAgent::makeXferReq (const nixl_xfer_op_t &operation,
     handle->telemetry.totalBytes = total_bytes;
     handle->telemetry.descCount = handle->initiatorDescs.descCount();
 
+    setTraceArgs(handle->traceable().postIdentity(), opt_args);
     ret = handle->engine->prepXfer(handle->backendOp,
                                    handle->initiatorDescs,
                                    handle->targetDescs,
@@ -921,6 +1062,7 @@ nixlAgent::makeXferReq (const nixl_xfer_op_t &operation,
         return ret;
     }
 
+    data->backendTraceSinks_.warnIfContextUnsupported(*backend, handle->traceable());
     req_hndl = handle.release();
     return NIXL_SUCCESS;
 }
@@ -932,14 +1074,7 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
                          const std::string &remote_agent,
                          nixlXferReqH* &req_hndl,
                          const nixl_opt_args_t* extra_params) const {
-    NIXL_TRACE_SCOPE(
-        trace_span, data->tracer_.get(), "nixl::createXferReq", nixl::trace::Kind::Generic);
-    NIXL_TRACE_ATTR(trace_span, "remote_agent", std::string_view{remote_agent});
-    NIXL_TRACE_ATTR(trace_span, "desc_count", static_cast<std::int64_t>(local_descs.descCount()));
-
-    nixl_status_t ret1, ret2;
     nixl_opt_b_args_t opt_args;
-    backend_set_t backend_set;
 
     req_hndl = nullptr;
 
@@ -967,81 +1102,45 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
         return NIXL_ERR_NOT_FOUND;
     }
 
-    if (!extra_params || extra_params->backends.size() == 0) {
-        // Finding backends that support the corresponding memories
-        // locally and remotely, and find the common ones.
-        backend_set_t *local_set = data->localSection_.queryBackends(local_descs.getType());
-        backend_set_t *remote_set = rem_sec_it->second.queryBackends(remote_descs.getType());
-        if (!local_set || !remote_set) {
-            NIXL_ERROR_FUNC << "no backends found for local or remote for their "
-                               "corresponding memory type";
-            return NIXL_ERR_NOT_FOUND;
-        }
-
-        for (auto & elm : *local_set)
-            if (remote_set->count(elm) != 0) {
-                backend_set.insert(elm);
-            }
-
-        if (backend_set.empty()) {
-            NIXL_ERROR_FUNC << "no potential backend found to be able to do the transfer";
-            return NIXL_ERR_NOT_FOUND;
-        }
-    } else {
-        for (auto & elm : extra_params->backends)
-            backend_set.insert(elm->engine);
-    }
-
     // TODO: when central KV is supported, add a call to fetchRemoteMD
     // TODO: merge descriptors back to back in memory (like makeXferReq).
     // TODO [Perf]: Avoid heap allocation on the datapath, maybe use a mem pool
 
-    auto handle = std::make_unique<nixlXferReqH>(remote_agent,
-                                                 operation,
-                                                 local_descs.getType(),
-                                                 remote_descs.getType(),
-                                                 rem_sec_it->second.getGeneration(),
-                                                 local_descs.descCount());
+    auto handle = makeRequest(data->tracer(),
+                              extra_params,
+                              remote_agent,
+                              operation,
+                              local_descs.getType(),
+                              remote_descs.getType(),
+                              local_descs.descCount(),
+                              rem_sec_it->second);
+    NIXL_TRACE_REQUEST_SPAN(span,
+                            handle->traceable(),
+                            Record::CreateXferReq,
+                            {AttributeKey::RemoteAgent, remote_agent},
+                            {AttributeKey::DescCount, local_descs.descCount()});
 
-    // Currently we loop through and find first local match. Can use a
-    // preference list or more exhaustive search.
-    for (auto &backend : backend_set) {
-        // If populate fails, it clears the resp before return
-        ret1 = data->localSection_.populate(local_descs, backend, handle->initiatorDescs);
-        ret2 = rem_sec_it->second.populate(remote_descs, backend, handle->targetDescs);
-
-        if ((ret1 == NIXL_SUCCESS) && (ret2 == NIXL_SUCCESS)) {
-            NIXL_INFO << "Selected backend: " << backend->getType();
-            handle->engine = backend;
-            break;
-        }
-    }
-
-    if (!handle->engine) {
-        NIXL_ERROR_FUNC << "no specified or potential backend had the required "
-                           "registrations to be able to do the transfer";
-        data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
-        return NIXL_ERR_NOT_FOUND;
+    const nixl_status_t select_ret = data->selectBackendAndPopulateDescs(extra_params,
+                                                                         local_descs,
+                                                                         remote_descs,
+                                                                         *rem_sec_it->second,
+                                                                         handle->engine,
+                                                                         handle->initiatorDescs,
+                                                                         handle->targetDescs);
+    if (select_ret != NIXL_SUCCESS) {
+        data->addErrorTelemetry(select_ret);
+        return select_ret;
     }
 
     if (extra_params) {
-        if (extra_params->notif) {
-            opt_args.notifMsg = *extra_params->notif;
-            opt_args.hasNotif = true;
-        } else if (extra_params->hasNotif) {
-            opt_args.notifMsg = extra_params->notifMsg;
-            opt_args.hasNotif = true;
-        }
-
         if (extra_params->customParam.length() > 0)
             opt_args.customParam = extra_params->customParam;
     }
 
-    if (opt_args.hasNotif && (!handle->engine->supportsNotif())) {
-        NIXL_ERROR_FUNC << "the selected backend '" << handle->engine->getType()
-                        << "' does not support notifications";
-        data->addErrorTelemetry(NIXL_ERR_BACKEND);
-        return NIXL_ERR_BACKEND;
+    const nixl_status_t notif_status = setNotif(*handle->engine, extra_params, opt_args);
+    if (notif_status != NIXL_SUCCESS) {
+        data->addErrorTelemetry(notif_status);
+        return notif_status;
     }
 
     handle->notifMsg = opt_args.notifMsg;
@@ -1053,19 +1152,21 @@ nixlAgent::createXferReq(const nixl_xfer_op_t &operation,
     handle->telemetry.totalBytes = total_bytes;
     handle->telemetry.descCount = handle->initiatorDescs.descCount();
 
-    ret1 = handle->engine->prepXfer(handle->backendOp,
-                                    handle->initiatorDescs,
-                                    handle->targetDescs,
-                                    handle->remoteAgent,
-                                    handle->backendHandle,
-                                    &opt_args);
-    if (ret1 != NIXL_SUCCESS) {
+    setTraceArgs(handle->traceable().postIdentity(), opt_args);
+    const nixl_status_t ret = handle->engine->prepXfer(handle->backendOp,
+                                                       handle->initiatorDescs,
+                                                       handle->targetDescs,
+                                                       handle->remoteAgent,
+                                                       handle->backendHandle,
+                                                       &opt_args);
+    if (ret != NIXL_SUCCESS) {
         NIXL_ERROR_FUNC << "backend '" << handle->engine->getType()
-                        << "' failed to prepare the transfer request with status " << ret1;
-        data->addErrorTelemetry(ret1);
-        return ret1;
+                        << "' failed to prepare the transfer request with status " << ret;
+        data->addErrorTelemetry(ret);
+        return ret;
     }
 
+    data->backendTraceSinks_.warnIfContextUnsupported(*handle->engine, handle->traceable());
     req_hndl = handle.release();
     return NIXL_SUCCESS;
 }
@@ -1083,9 +1184,9 @@ nixlAgent::estimateXferCost(const nixlXferReqH *req_hndl,
     // Check if the remote agent connection info is still valid
     // (assuming cost estimation requires connection info like transfers)
     if (!req_hndl->remoteAgent.empty() &&
-        (data->remoteSections_.count(req_hndl->remoteAgent) == 0)) {
-        NIXL_ERROR_FUNC << "invalid request handle, remote agent was invalidated "
-                           "after transfer request creation";
+        (!req_hndl->remoteSection || !req_hndl->remoteSection->isValid())) {
+        NIXL_ERROR_FUNC << "invalid request handle, remote agent was invalidated or "
+                           "re-registered after transfer request creation";
         data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
         return NIXL_ERR_NOT_FOUND;
     }
@@ -1125,49 +1226,65 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    // Request-handle address is a stable id shared with the completion below,
-    // so the two link even when posted and polled from different threads.
-    NIXL_TRACE_CORRELATION_SCOPE(data->tracer_.get(), reinterpret_cast<std::uint64_t>(req_hndl));
-    NIXL_TRACE_SCOPE(trace_span,
-                     data->tracer_.get(),
-                     req_hndl->backendOp == NIXL_WRITE ? "nixl::postXferReq.write" :
-                                                         "nixl::postXferReq.read",
-                     req_hndl->backendOp == NIXL_WRITE ? nixl::trace::Kind::CommSend :
-                                                         nixl::trace::Kind::CommRecv);
-    NIXL_TRACE_ATTR(trace_span, "remote_agent", std::string_view{req_hndl->remoteAgent});
-    NIXL_TRACE_ATTR(trace_span, "bytes", static_cast<std::int64_t>(req_hndl->telemetry.totalBytes));
-
+    chrono_point_t start_time;
+    std::optional<nixlTime::nixlDuration> timer;
     if (data->telemetry_) {
-        req_hndl->telemetry.startTime = std::chrono::steady_clock::now();
-        req_hndl->timer.restart();
+        start_time = std::chrono::steady_clock::now();
+        timer.emplace();
     }
 
     std::shared_lock<nixlLock> read_lock(data->lock);
-    // Check if the remote was invalidated before post/repost
-    if (data->remoteSections_.count(req_hndl->remoteAgent) == 0) {
+    // The request was created against a specific remote registration generation: refuse to
+    // post if that generation was invalidated or replaced by a re-registration meanwhile.
+    if (!req_hndl->remoteSection || !req_hndl->remoteSection->isValid()) {
         NIXL_ERROR_FUNC << "remote agent '" << req_hndl->remoteAgent
-                        << "' was invalidated after transfer request creation";
+                        << "' was invalidated or re-registered after transfer request creation; "
+                           "not posting stale handle";
         data->addErrorTelemetry(NIXL_ERR_NOT_FOUND);
         return NIXL_ERR_NOT_FOUND;
     }
 
     // We can't repost while a request is in progress
     if (req_hndl->status == NIXL_IN_PROG) {
-        req_hndl->status = req_hndl->engine->checkXfer(
-                                     req_hndl->backendHandle);
+        req_hndl->setStatus(req_hndl->engine->checkXfer(req_hndl->backendHandle));
+        if (req_hndl->status == NIXL_SUCCESS) {
+            if (data->telemetry_) {
+                req_hndl->updateRequestStats(data->telemetry_.get(), NIXL_TELEMETRY_FINISH);
+            }
+        }
         if (req_hndl->status == NIXL_IN_PROG) {
             NIXL_ERROR_FUNC << "transfer request is still in progress and cannot be reposted";
+            data->addErrorTelemetry(NIXL_ERR_REPOST_ACTIVE);
             return NIXL_ERR_REPOST_ACTIVE;
         }
 
+        if (req_hndl->status < 0) {
+            data->addErrorTelemetry(req_hndl->status);
+        }
+
         if (req_hndl->status == NIXL_ERR_REMOTE_DISCONNECT) {
-            read_lock.unlock();
-            NIXL_LOCK_GUARD(data->lock);
-            data->invalidateRemoteData(req_hndl->remoteAgent, req_hndl->remoteGeneration_);
             NIXL_ERROR_FUNC << "remote agent '" << req_hndl->remoteAgent
                             << "' was disconnected after transfer request creation";
             return NIXL_ERR_REMOTE_DISCONNECT;
         }
+    }
+
+    nixlCompletionMonitor::impl *const monitor =
+        (extra_params && extra_params->monitor) ? extra_params->monitor->impl_.get() : nullptr;
+    if (monitor != nullptr) {
+        if (&monitor->agent() != this) {
+            NIXL_ERROR_FUNC << "completion monitor belongs to a different agent";
+            data->addErrorTelemetry(NIXL_ERR_INVALID_PARAM);
+            return NIXL_ERR_INVALID_PARAM;
+        }
+        // TODO: for such a backend the monitor wait could poll getXferStatus instead of failing
+        if (!req_hndl->engine->supportsCapability(nixl_backend_capability_t::COMPLETION)) {
+            NIXL_ERROR_FUNC << "the selected backend '" << req_hndl->engine->getType()
+                            << "' does not support completion monitors";
+            data->addErrorTelemetry(NIXL_ERR_NOT_SUPPORTED);
+            return NIXL_ERR_NOT_SUPPORTED;
+        }
+        opt_args.callback = req_hndl;
     }
 
     // Carrying over notification from xfer handle creation time
@@ -1176,52 +1293,62 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
         opt_args.hasNotif = true;
     }
 
-    // Updating the notification based on opt_args
     if (extra_params) {
-        if (extra_params->notif) {
-            req_hndl->notifMsg = *extra_params->notif;
-            opt_args.notifMsg = *extra_params->notif;
-            req_hndl->hasNotif = true;
-            opt_args.hasNotif = true;
-        } else if (extra_params->hasNotif) {
-            req_hndl->notifMsg = extra_params->notifMsg;
-            opt_args.notifMsg = extra_params->notifMsg;
-            req_hndl->hasNotif = true;
-            opt_args.hasNotif = true;
-        } else {
-            req_hndl->hasNotif = false;
-            opt_args.hasNotif = false;
-        }
+        opt_args.customParam = extra_params->customParam;
     }
 
-    if (opt_args.hasNotif && (!req_hndl->engine->supportsNotif())) {
-        NIXL_ERROR_FUNC << "the selected backend '" << req_hndl->engine->getType()
-                        << "' does not support notifications";
-        data->addErrorTelemetry(NIXL_ERR_BACKEND);
-        return NIXL_ERR_BACKEND;
+    // A notification of extra_params replaces the one of the request
+    const nixl_status_t notif_status = setNotif(*req_hndl->engine, extra_params, opt_args);
+    if (notif_status != NIXL_SUCCESS) {
+        data->addErrorTelemetry(notif_status);
+        return notif_status;
     }
 
-    // If status is not NIXL_IN_PROG we can repost,
-    req_hndl->status = req_hndl->engine->postXfer(req_hndl->backendOp,
-                                                  req_hndl->initiatorDescs,
-                                                  req_hndl->targetDescs,
-                                                  req_hndl->remoteAgent,
-                                                  req_hndl->backendHandle,
-                                                  &opt_args);
+    if (extra_params) {
+        req_hndl->notifMsg = opt_args.notifMsg;
+        req_hndl->hasNotif = opt_args.hasNotif;
+    }
+
+    NIXL_TRACE_POST_SPAN(span,
+                         req_hndl->traceable_,
+                         extra_params,
+                         req_hndl->backendOp == NIXL_WRITE ? Record::PostXferReqWrite :
+                                                             Record::PostXferReqRead,
+                         {AttributeKey::RemoteAgent, req_hndl->remoteAgent},
+                         {AttributeKey::Bytes, req_hndl->telemetry.totalBytes});
+    setTraceArgs(req_hndl->traceable().postIdentity(), opt_args);
+
+    if (timer) {
+        req_hndl->telemetry.startTime = start_time;
+        req_hndl->timer = *timer;
+    }
+
+    // The backend can report completion during postXfer.
+    if (auto *const prev_monitor = req_hndl->monitor_.exchange(monitor)) {
+        prev_monitor->detach(req_hndl);
+    }
+
+    req_hndl->setStatus(req_hndl->engine->postXfer(req_hndl->backendOp,
+                                                   req_hndl->initiatorDescs,
+                                                   req_hndl->targetDescs,
+                                                   req_hndl->remoteAgent,
+                                                   req_hndl->backendHandle,
+                                                   &opt_args));
 
     if (req_hndl->status < 0) {
+        req_hndl->monitor_ = nullptr;
         if (req_hndl->status == NIXL_ERR_REMOTE_DISCONNECT) {
-            read_lock.unlock();
-            NIXL_LOCK_GUARD(data->lock);
             NIXL_ERROR_FUNC << "remote agent '" << req_hndl->remoteAgent
                             << "' was disconnected after transfer request creation";
-            data->invalidateRemoteData(req_hndl->remoteAgent, req_hndl->remoteGeneration_);
-            return NIXL_ERR_REMOTE_DISCONNECT;
+            data->addErrorTelemetry(NIXL_ERR_REMOTE_DISCONNECT);
+            return NIXL_TRACE_FINISH(span, NIXL_ERR_REMOTE_DISCONNECT);
         } else {
             NIXL_ERROR_FUNC << "backend '" << req_hndl->engine->getType()
                             << "' failed to post the transfer request with status "
                             << req_hndl->status;
         }
+    } else if (monitor != nullptr) {
+        monitor->attach(req_hndl);
     }
 
     if (data->telemetry_) {
@@ -1236,7 +1363,7 @@ nixlAgent::postXferReq(nixlXferReqH *req_hndl,
         }
     }
 
-    return req_hndl->status;
+    return NIXL_TRACE_FINISH(span, req_hndl->status);
 }
 
 nixl_status_t
@@ -1246,30 +1373,15 @@ nixlAgent::getXferStatus (nixlXferReqH *req_hndl) const {
     // If the status is done, no need to recheck and no state changes.
     // Same for users incorrectly recalling this method in error/done.
     if (req_hndl->status == NIXL_IN_PROG) {
-        // Check if the remote was invalidated before completion
-        if (data->remoteSections_.count(req_hndl->remoteAgent) == 0) {
-            NIXL_ERROR_FUNC << "remote agent '" << req_hndl->remoteAgent
-                            << "' was invalidated during transfer";
-            return NIXL_ERR_NOT_FOUND;
-        }
-
-        req_hndl->status = req_hndl->engine->checkXfer(req_hndl->backendHandle);
+        req_hndl->setStatus(req_hndl->engine->checkXfer(req_hndl->backendHandle));
         if (req_hndl->status < 0) {
             if (req_hndl->status == NIXL_ERR_REMOTE_DISCONNECT) {
-                read_lock.unlock();
-                NIXL_LOCK_GUARD(data->lock);
-                data->invalidateRemoteData(req_hndl->remoteAgent, req_hndl->remoteGeneration_);
+                data->addErrorTelemetry(NIXL_ERR_REMOTE_DISCONNECT);
                 return NIXL_ERR_REMOTE_DISCONNECT;
             } else {
                 NIXL_ERROR_FUNC << "backend '" << req_hndl->engine->getType()
                                 << "' returned error status " << req_hndl->status;
             }
-        }
-        if (req_hndl->status == NIXL_SUCCESS) {
-            NIXL_TRACE_CORRELATION_SCOPE(data->tracer_.get(),
-                                         reinterpret_cast<std::uint64_t>(req_hndl));
-            NIXL_TRACE_MARK(
-                data->tracer_.get(), "nixl::xfer.complete", nixl::trace::Kind::Metadata);
         }
         if (data->telemetry_) {
             if (req_hndl->status == NIXL_SUCCESS) {
@@ -1302,6 +1414,16 @@ nixlAgent::getXferTelemetry(const nixlXferReqH *req_hndl, nixl_xfer_telem_t &tel
 }
 
 nixl_status_t
+nixlAgent::getXferTraceInfo(const nixlXferReqH *req_hndl, nixl_xfer_trace_info_t &info) const {
+    if (!req_hndl) {
+        NIXL_ERROR_FUNC << "transfer request handle is null";
+        return NIXL_ERR_INVALID_PARAM;
+    }
+
+    return nixl::trace::traceInfo(req_hndl->traceable(), info);
+}
+
+nixl_status_t
 nixlAgent::queryXferBackend(const nixlXferReqH* req_hndl,
                             nixlBackendH* &backend) const {
     NIXL_LOCK_GUARD(data->lock);
@@ -1309,33 +1431,76 @@ nixlAgent::queryXferBackend(const nixlXferReqH* req_hndl,
     return NIXL_SUCCESS;
 }
 
-nixl_status_t
-nixlAgent::releaseXferReq(nixlXferReqH *req_hndl) const {
+void
+nixlAgent::cancelXferReq(nixlXferReqH &req_hndl) const {
+    NIXL_TRACE_REQUEST_SPAN(span, req_hndl.traceable(), Record::CancelXferReq);
 
     NIXL_SHARED_LOCK_GUARD(data->lock);
-    //attempt to cancel request
+    if (req_hndl.status != NIXL_IN_PROG) {
+        NIXL_WARN << __FUNCTION__ << ": only an in-flight transfer request can be canceled";
+        return;
+    }
+    if (!req_hndl.engine->supportsCapability(nixl_backend_capability_t::XFER_CANCEL)) {
+        NIXL_DEBUG << "backend '" << req_hndl.engine->getType()
+                   << "' does not support canceling transfer requests";
+        return;
+    }
+    req_hndl.engine->cancelXfer(req_hndl.backendHandle);
+}
+
+/** Release only when safe; refusal preserves the request and its backend handle for retry. */
+nixl_status_t
+nixlAgent::releaseXferReq(nixlXferReqH *req_hndl) const {
+    NIXL_TRACE_REQUEST_SPAN(span, req_hndl->traceable(), Record::ReleaseXferReq);
+
+    std::shared_lock<nixlLock> read_lock(data->lock);
+    std::unique_lock<nixlLock> write_lock(data->lock, std::defer_lock);
+    if (req_hndl->remoteSection && !req_hndl->remoteSection->isValid()) [[unlikely]] {
+        read_lock.unlock();
+        write_lock.lock();
+    }
+    // Refresh the transfer status before releasing its resources.
     if(req_hndl->status == NIXL_IN_PROG) {
-        req_hndl->status = req_hndl->engine->checkXfer(
-                                     req_hndl->backendHandle);
-
-        if(req_hndl->status == NIXL_IN_PROG) {
-
-            req_hndl->status = req_hndl->engine->releaseReqH(
-                                         req_hndl->backendHandle);
-
-            if (req_hndl->status < 0) {
-                NIXL_ERROR_FUNC << "backend '" << req_hndl->engine->getType()
-                                << "' could not release transfer request and returned error status "
-                                << req_hndl->status;
-                return NIXL_ERR_REPOST_ACTIVE; // Might need renaming
+        req_hndl->setStatus(req_hndl->engine->checkXfer(req_hndl->backendHandle));
+        if (req_hndl->status == NIXL_SUCCESS) {
+            if (data->telemetry_) {
+                req_hndl->updateRequestStats(data->telemetry_.get(), NIXL_TELEMETRY_FINISH);
             }
-            // just in case the backend doesn't set to NULL on success
-            // this will prevent calling releaseReqH again in destructor
-            req_hndl->backendHandle = nullptr;
+        } else if (req_hndl->status < 0) {
+            data->addErrorTelemetry(req_hndl->status);
         }
     }
+    if (req_hndl->status == NIXL_IN_PROG) {
+        NIXL_DEBUG << "backend '" << req_hndl->engine->getType()
+                   << "' cannot release an active transfer";
+        return NIXL_TRACE_FINISH(span, NIXL_ERR_REPOST_ACTIVE);
+    }
+    // Honor backend release refusal in every cached transfer state. Only a
+    // successful release transfers ownership away from the caller.
+    if (req_hndl->backendHandle != nullptr) {
+        const nixl_status_t release_status = req_hndl->engine->releaseReqH(req_hndl->backendHandle);
+        if (release_status != NIXL_SUCCESS) {
+            if (release_status == NIXL_IN_PROG || release_status == NIXL_ERR_NOT_ALLOWED) {
+                NIXL_DEBUG << "backend '" << req_hndl->engine->getType()
+                           << "' deferred transfer request release with status " << release_status;
+            } else {
+                NIXL_ERROR_FUNC << "backend '" << req_hndl->engine->getType()
+                                << "' could not release transfer request and returned status "
+                                << release_status;
+                data->addErrorTelemetry(NIXL_ERR_REPOST_ACTIVE);
+            }
+            return NIXL_TRACE_FINISH(span, NIXL_ERR_REPOST_ACTIVE);
+        }
+        // Prevent a second release in the destructor.
+        req_hndl->backendHandle = nullptr;
+    }
+    nixlCompletionMonitor::impl *const monitor = req_hndl->monitor_;
+    if (monitor != nullptr) {
+        monitor->detach(req_hndl);
+    }
+    const nixl_status_t status = NIXL_TRACE_END(span, NIXL_SUCCESS);
     delete req_hndl;
-    return NIXL_SUCCESS;
+    return status;
 }
 
 nixl_status_t
@@ -1346,14 +1511,45 @@ nixlAgent::releasedDlistH (nixlDlistH* dlist_hndl) const {
 }
 
 nixl_status_t
+nixlAgent::registerNotifCallback(std::string_view prefix,
+                                 std::shared_ptr<nixlNotifCallback> callback) {
+    const auto status = data->notifDispatcher_.add(prefix, std::move(callback));
+    if (status != NIXL_SUCCESS) {
+        return status;
+    }
+
+    // Registration stays silent until a backend that receives notifications is loaded,
+    // since the backend that will deliver them may be created later.
+    NIXL_SHARED_LOCK_GUARD(data->lock);
+    const auto &backends = data->backendEngines_;
+    const auto receives_notifs = [](const auto &backend) {
+        return backend.second->supportsNotif();
+    };
+    const auto supports_callback = [](const auto &backend) {
+        return backend.second->supportsCapability(nixl_backend_capability_t::NOTIF_CALLBACK);
+    };
+    if (std::any_of(backends.begin(), backends.end(), receives_notifs) &&
+        std::none_of(backends.begin(), backends.end(), supports_callback)) {
+        NIXL_WARN << "Agent '" << data->name_
+                  << "' registered a notification callback, but no loaded backend supports it";
+    }
+    return status;
+}
+
+nixl_status_t
+nixlAgent::deregisterNotifCallback(std::string_view prefix) noexcept {
+    return data->notifDispatcher_.remove(prefix);
+}
+
+nixl_status_t
 nixlAgent::getNotifs(nixl_notifs_t &notif_map,
                      const nixl_opt_args_t* extra_params) {
-    NIXL_TRACE_SCOPE(
-        trace_span, data->tracer_.get(), "nixl::getNotifs", nixl::trace::Kind::Metadata);
+    [[maybe_unused]] const nixlTime::us_t trace_start = NIXL_TRACE_NOW(data->tracer());
 
     notif_list_t bknd_notif_list;
     nixl_status_t   ret, bad_ret=NIXL_SUCCESS;
     backend_list_t* backend_list;
+    bool notified = false;
 
     NIXL_LOCK_GUARD(data->lock);
     if (!extra_params || extra_params->backends.size() == 0) {
@@ -1365,8 +1561,9 @@ nixlAgent::getNotifs(nixl_notifs_t &notif_map,
     } else {
         backend_list = new backend_list_t();
         for (auto & elm : extra_params->backends)
-            if (elm->engine->supportsNotif())
-                backend_list->push_back(elm->engine);
+            if (elm->getEngine()->supportsNotif()) {
+                backend_list->push_back(elm->getEngine());
+            }
 
         if (backend_list->empty()) {
             NIXL_ERROR_FUNC << "none of specified backends support notifications";
@@ -1390,6 +1587,7 @@ nixlAgent::getNotifs(nixl_notifs_t &notif_map,
         if (bknd_notif_list.size() == 0)
             continue;
 
+        notified = true;
         for (auto & elm: bknd_notif_list) {
             if (notif_map.count(elm.first) == 0)
                 notif_map[elm.first] = std::vector<nixl_blob_t>();
@@ -1401,6 +1599,10 @@ nixlAgent::getNotifs(nixl_notifs_t &notif_map,
     if (extra_params && extra_params->backends.size() > 0)
         delete backend_list;
 
+    if (notified) {
+        NIXL_TRACE_EMIT_SPAN(data->tracer(), Record::GetNotifs, trace_start);
+    }
+
     // If any backend had an error, it was already logged
     return bad_ret;
 }
@@ -1409,9 +1611,11 @@ nixl_status_t
 nixlAgent::genNotif(const std::string &remote_agent,
                     const nixl_blob_t &msg,
                     const nixl_opt_args_t *extra_params) const {
-    NIXL_TRACE_SCOPE(
-        trace_span, data->tracer_.get(), "nixl::genNotif", nixl::trace::Kind::Metadata);
-    NIXL_TRACE_ATTR(trace_span, "remote_agent", std::string_view{remote_agent});
+    NIXL_TRACE_SCOPE_UNDER(span,
+                           data->tracer(),
+                           extra_params,
+                           Record::GenNotif,
+                           {AttributeKey::RemoteAgent, remote_agent});
 
     backend_list_t backend_list_value;
     backend_list_t *backend_list;
@@ -1422,8 +1626,8 @@ nixlAgent::genNotif(const std::string &remote_agent,
     } else {
         backend_list = &backend_list_value;
         for (auto &elm : extra_params->backends) {
-            if (elm->engine->supportsNotif()) {
-                backend_list->push_back(elm->engine);
+            if (elm->getEngine()->supportsNotif()) {
+                backend_list->push_back(elm->getEngine());
             }
         }
     }
@@ -1470,14 +1674,13 @@ nixlAgent::genNotif(const std::string &remote_agent,
 }
 
 nixl_status_t
-nixlAgent::getLocalMD (nixl_blob_t &str) const {
-    size_t conn_cnt;
+nixlAgentData::getLocalMD(nixl_blob_t &str) {
     nixl_backend_t nixl_backend;
     nixl_status_t ret;
 
-    NIXL_LOCK_GUARD(data->lock);
-    // data->connMd_ was populated when the backend was created
-    conn_cnt = data->connMd_.size();
+    NIXL_LOCK_GUARD(lock);
+    // connMd_ was populated when the backend was created
+    const size_t conn_cnt = connMd_.size();
 
     if (conn_cnt == 0) { // Error, no backend supports remote
         NIXL_ERROR_FUNC << "no backends support remote operations";
@@ -1485,27 +1688,39 @@ nixlAgent::getLocalMD (nixl_blob_t &str) const {
     }
 
     nixlSerDes sd;
-    ret = sd.addStr("Agent", data->name_);
+    ret = sd.addStr("Agent", name_);
     // Always returns SUCCESS, serdes class logs errors if necessary
-    if (ret) return NIXL_ERR_UNKNOWN;
+    if (ret != NIXL_SUCCESS) {
+        return NIXL_ERR_UNKNOWN;
+    }
 
     ret = sd.addBuf("Conns", &conn_cnt, sizeof(conn_cnt));
-    if (ret) return NIXL_ERR_UNKNOWN;
+    if (ret != NIXL_SUCCESS) {
+        return NIXL_ERR_UNKNOWN;
+    }
 
-    for (auto &c : data->connMd_) {
+    for (auto &c : connMd_) {
         nixl_backend = c.first;
         ret = sd.addStr("t", nixl_backend);
-        if (ret) break;
+        if (ret != NIXL_SUCCESS) {
+            break;
+        }
         ret = sd.addStr("c", c.second);
-        if (ret) break;
+        if (ret != NIXL_SUCCESS) {
+            break;
+        }
     }
-    if (ret) return NIXL_ERR_UNKNOWN;
+    if (ret != NIXL_SUCCESS) {
+        return NIXL_ERR_UNKNOWN;
+    }
 
     ret = sd.addStr("", "MemSection");
-    if (ret) return NIXL_ERR_UNKNOWN;
+    if (ret != NIXL_SUCCESS) {
+        return NIXL_ERR_UNKNOWN;
+    }
 
-    ret = data->localSection_.serialize(&sd);
-    if (ret) {
+    ret = localSection_.serialize(&sd);
+    if (ret != NIXL_SUCCESS) {
         NIXL_ERROR_FUNC << "serialization failed";
         return ret;
     }
@@ -1515,19 +1730,26 @@ nixlAgent::getLocalMD (nixl_blob_t &str) const {
 }
 
 nixl_status_t
-nixlAgent::getLocalPartialMD(const nixl_reg_dlist_t &descs,
-                             nixl_blob_t &str,
-                             const nixl_opt_args_t* extra_params) const {
+nixlAgent::getLocalMD(nixl_blob_t &str) const {
+    // Single serialization implementation lives in nixlAgentData (the metadata
+    // context the manager also uses); this public entry point delegates to it.
+    return data->getLocalMD(str);
+}
+
+nixl_status_t
+nixlAgentData::getLocalPartialMD(const nixl_reg_dlist_t &descs,
+                                 nixl_blob_t &str,
+                                 const nixl_opt_args_t *extra_params) {
     backend_list_t tmp_list;
     backend_list_t *backend_list;
     nixl_status_t ret;
 
-    NIXL_LOCK_GUARD(data->lock);
+    NIXL_LOCK_GUARD(lock);
 
     if (!extra_params || extra_params->backends.size() == 0) {
-        if (descs.descCount() != 0) {
+        if (!descs.isEmpty()) {
             // Non-empty dlist, return backends that support the memory type
-            backend_list = &data->memToBackend[descs.getType()];
+            backend_list = &memToBackend[descs.getType()];
             if (backend_list->empty()) {
                 NIXL_ERROR_FUNC << "no available backends for mem type '" << descs.getType() << "'";
                 return NIXL_ERR_NOT_FOUND;
@@ -1535,24 +1757,26 @@ nixlAgent::getLocalPartialMD(const nixl_reg_dlist_t &descs,
         } else {
             // Empty dlist, return all backends
             backend_list = &tmp_list;
-            for (const auto &elm : data->backendEngines_) {
+            for (const auto &elm : backendEngines_) {
                 backend_list->push_back(elm.second.get());
             }
         }
     } else {
         backend_list = &tmp_list;
         for (const auto &elm : extra_params->backends) {
-            backend_list->push_back(elm->engine);
+            backend_list->push_back(elm->getEngine());
         }
     }
 
     // First find all relevant engines and their conn info.
     // Best effort, ignore if no conn info (meaning backend doesn't support remote).
     backend_set_t selected_engines;
-    std::vector<typename decltype(data->connMd_)::iterator> found_iters;
+    std::vector<typename decltype(connMd_)::iterator> found_iters;
     for (const auto &backend : *backend_list) {
-        auto it = data->connMd_.find(backend->getType());
-        if (it == data->connMd_.end()) continue;
+        auto it = connMd_.find(backend->getType());
+        if (it == connMd_.end()) {
+            continue;
+        }
         found_iters.push_back(it);
         selected_engines.insert(backend);
     }
@@ -1563,29 +1787,42 @@ nixlAgent::getLocalPartialMD(const nixl_reg_dlist_t &descs,
     }
 
     nixlSerDes sd;
-    ret = sd.addStr("Agent", data->name_);
+    ret = sd.addStr("Agent", name_);
     // Always returns SUCCESS, serdes class logs errors if necessary
-    if (ret) return NIXL_ERR_UNKNOWN;
+    if (ret != NIXL_SUCCESS) {
+        return NIXL_ERR_UNKNOWN;
+    }
 
     // Only add connection info if requested via extra_params or empty dlist
     size_t conn_cnt = ((extra_params && extra_params->includeConnInfo) || descs.descCount() == 0) ?
-                      found_iters.size() : 0;
+        found_iters.size() :
+        0;
     ret = sd.addBuf("Conns", &conn_cnt, sizeof(conn_cnt));
-    if (ret) return NIXL_ERR_UNKNOWN;
+    if (ret != NIXL_SUCCESS) {
+        return NIXL_ERR_UNKNOWN;
+    }
 
     for (size_t i = 0; i < conn_cnt; i++) {
         ret = sd.addStr("t", found_iters[i]->first);
-        if (ret) break;
+        if (ret != NIXL_SUCCESS) {
+            break;
+        }
         ret = sd.addStr("c", found_iters[i]->second);
-        if (ret) break;
+        if (ret != NIXL_SUCCESS) {
+            break;
+        }
     }
-    if (ret) return NIXL_ERR_UNKNOWN;
+    if (ret != NIXL_SUCCESS) {
+        return NIXL_ERR_UNKNOWN;
+    }
 
     ret = sd.addStr("", "MemSection");
-    if (ret) return NIXL_ERR_UNKNOWN;
+    if (ret != NIXL_SUCCESS) {
+        return NIXL_ERR_UNKNOWN;
+    }
 
-    ret = data->localSection_.serializePartial(&sd, selected_engines, descs);
-    if (ret) {
+    ret = localSection_.serializePartial(&sd, selected_engines, descs);
+    if (ret != NIXL_SUCCESS) {
         NIXL_ERROR_FUNC << "serialization failed";
         return ret;
     }
@@ -1594,38 +1831,37 @@ nixlAgent::getLocalPartialMD(const nixl_reg_dlist_t &descs,
     return NIXL_SUCCESS;
 }
 
+// Deserializes a metadata blob into the two per-remote maps that make a peer
+// addressable: remoteSections_ (its memory descriptors) and remoteBackends_ (its
+// connection info, per backend). Until both exist, no transfer to that peer can
+// be built.
 nixl_status_t
-nixlAgent::loadRemoteMD (const nixl_blob_t &remote_metadata,
-                         std::string &agent_name) {
-    NIXL_TRACE_SCOPE(
-        trace_span, data->tracer_.get(), "nixl::loadRemoteMD", nixl::trace::Kind::Metadata);
-
+nixlAgentData::loadRemoteMD(const nixl_blob_t &remote_metadata, std::string &out_name) {
     nixlSerDes sd;
     nixl_blob_t conn_info;
     nixl_backend_t nixl_backend;
     nixl_status_t ret;
 
-    NIXL_LOCK_GUARD(data->lock);
+    NIXL_LOCK_GUARD(lock);
     ret = sd.importStr(remote_metadata);
     if (ret != NIXL_SUCCESS) {
         NIXL_ERROR_FUNC << "failed to deserialize remote metadata";
         return NIXL_ERR_MISMATCH;
     }
 
-    std::string remote_agent = sd.getStr("Agent");
+    const std::string remote_agent = sd.getStr("Agent");
     if (remote_agent.empty()) {
         NIXL_ERROR_FUNC << "error in deserializing remote agent name";
         return NIXL_ERR_MISMATCH;
     }
 
-    if (remote_agent == data->name_) {
+    if (remote_agent == name_) {
         NIXL_ERROR_FUNC << "remote agent name same as local agent, "
                            "no need to load metadata";
         return NIXL_ERR_INVALID_PARAM;
     }
 
     NIXL_DEBUG << "Loading remote metadata for agent: " << remote_agent;
-    NIXL_TRACE_ATTR(trace_span, "remote_agent", std::string_view{remote_agent});
 
     size_t conn_cnt;
     ret = sd.getBuf("Conns", &conn_cnt, sizeof(conn_cnt));
@@ -1644,7 +1880,7 @@ nixlAgent::loadRemoteMD (const nixl_blob_t &remote_metadata,
             return NIXL_ERR_MISMATCH;
         }
 
-        ret = data->loadConnInfo(remote_agent, nixl_backend, conn_info);
+        ret = loadConnInfo(remote_agent, nixl_backend, conn_info);
         if (ret == NIXL_SUCCESS) {
             count++;
         } else if (ret != NIXL_ERR_NOT_SUPPORTED) {
@@ -1664,163 +1900,171 @@ nixlAgent::loadRemoteMD (const nixl_blob_t &remote_metadata,
         return NIXL_ERR_MISMATCH;
     }
 
-    ret = data->loadRemoteSections(remote_agent, sd);
+    ret = loadRemoteSections(remote_agent, sd);
     if (ret != NIXL_SUCCESS) {
         NIXL_ERROR_FUNC << "error loading remote metadata for agent '" << remote_agent
                         << "' with status " << ret;
         return ret;
     }
 
-    agent_name = remote_agent;
+    out_name = remote_agent;
     return NIXL_SUCCESS;
 }
 
 nixl_status_t
-nixlAgent::invalidateRemoteMD(const std::string &remote_agent) {
-    NIXL_LOCK_GUARD(data->lock);
+nixlAgent::getLocalPartialMD(const nixl_reg_dlist_t &descs,
+                             nixl_blob_t &str,
+                             const nixl_opt_args_t *extra_params) const {
+    // Single serialization implementation lives in nixlAgentData (the metadata
+    // context the manager also uses); this public entry point delegates to it.
+    return data->getLocalPartialMD(descs, str, extra_params);
+}
 
-    if (remote_agent == data->name_) {
+nixl_status_t
+nixlAgent::loadRemoteMD(const nixl_blob_t &remote_metadata, std::string &agent_name) {
+    NIXL_TRACE_SCOPE(span, data->tracer(), Record::LoadRemoteMd);
+
+    // Single deserialization implementation lives in nixlAgentData (the metadata
+    // context the manager also uses); this public entry point delegates to it.
+    const nixl_status_t ret = data->loadRemoteMD(remote_metadata, agent_name);
+    if (ret == NIXL_SUCCESS) {
+        NIXL_TRACE_ATTR(span, AttributeKey::RemoteAgent, std::string_view{agent_name});
+    }
+    return ret;
+}
+
+// Evicts a peer from both per-remote maps and disconnects the backends that were
+// connected to it. Called by the public method and, through the metadata context,
+// by backends acting on an inbound invalidation (P2P INVL, etcd watch).
+nixl_status_t
+nixlAgentData::invalidateRemoteMD(const std::string &remote_agent) {
+    // name_ is fixed at construction, so this needs no lock.
+    if (remote_agent == name_) {
         NIXL_ERROR_FUNC << "remote agent same as local agent, cannot invalidate local metadata";
         return NIXL_ERR_INVALID_PARAM;
     }
 
-    nixl_status_t ret = NIXL_ERR_NOT_FOUND;
-    if (data->remoteSections_.erase(remote_agent) > 0) {
-        ret = NIXL_SUCCESS;
-    }
+    NIXL_LOCK_GUARD(lock);
+    return invalidateRemoteMDLocked(remote_agent);
+}
 
-    if (data->remoteBackends_.count(remote_agent) != 0) {
-        for (auto &it : data->remoteBackends_[remote_agent]) {
-            data->backendEngines_[it.first]->disconnect(remote_agent);
-        }
-
-        data->remoteBackends_.erase(remote_agent);
-        ret = NIXL_SUCCESS;
-    }
-
-    if (ret == NIXL_ERR_NOT_FOUND)
+nixl_status_t
+nixlAgentData::invalidateRemoteMDLocked(const std::string &remote_agent) {
+    nixl_status_t ret = NIXL_SUCCESS;
+    const auto sec_it = remoteSections_.find(remote_agent);
+    if (sec_it == remoteSections_.end()) {
         NIXL_INFO << __FUNCTION__ << ": remote metadata for agent '" << remote_agent
                   << "' not found.";
-    else if (ret != NIXL_SUCCESS)
-        NIXL_ERROR_FUNC << "error invalidating remote metadata for agent '" << remote_agent
-                        << "' with status " << ret;
+        ret = NIXL_ERR_NOT_FOUND;
+    } else {
+        sec_it->second->invalidate();
+        remoteSections_.erase(sec_it);
+    }
+
+    const auto rb_it = remoteBackends_.find(remote_agent);
+    if (rb_it != remoteBackends_.end()) {
+        for (const auto &[backend, conn_info] : rb_it->second) {
+            const nixl_status_t status = backendEngines_[backend]->disconnect(remote_agent);
+            if (status != NIXL_SUCCESS) {
+                NIXL_WARN << "backend '" << backend << "' failed to disconnect from agent '"
+                          << remote_agent << "' with status " << status;
+                ret = status;
+            }
+        }
+
+        remoteBackends_.erase(rb_it);
+    }
+    return ret;
+}
+
+// Relocated from the former nixl_listener.cpp (shared cache helpers used by the
+// load/invalidate paths).
+nixl_status_t
+nixlAgentData::loadConnInfo(const std::string &remote_name,
+                            const nixl_backend_t &backend,
+                            const nixl_blob_t &conn_info) {
+    const auto be_it = backendEngines_.find(backend);
+    if (be_it == backendEngines_.end()) {
+        NIXL_DEBUG << "Agent " << name_ << " does not support a remote backend: " << backend;
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+
+    // No need to reload same conn info, error if it changed
+    auto r_it = remoteBackends_.find(remote_name);
+    if (r_it != remoteBackends_.end()) {
+        const auto rb_it = r_it->second.find(backend);
+        if (rb_it != r_it->second.end()) {
+            if (rb_it->second != conn_info) {
+                return NIXL_ERR_NOT_ALLOWED;
+            }
+            return NIXL_SUCCESS;
+        }
+    }
+
+    nixlBackendEngine *eng = be_it->second.get();
+    if (!eng->supportsRemote()) {
+        NIXL_DEBUG << backend << " does not support remote operations";
+        return NIXL_ERR_NOT_SUPPORTED;
+    }
+
+    const nixl_status_t ret = eng->loadRemoteConnInfo(remote_name, conn_info);
+    if (ret != NIXL_SUCCESS) {
+        return ret;
+    }
+
+    // Only now, so a failed load leaves no empty entry behind for this remote.
+    if (r_it == remoteBackends_.end()) {
+        r_it = remoteBackends_.try_emplace(remote_name).first;
+    }
+    r_it->second.emplace(backend, conn_info);
+    return NIXL_SUCCESS;
+}
+
+nixl_status_t
+nixlAgentData::loadRemoteSections(const std::string &remote_name, nixlSerDes &sd) {
+    auto it = remoteSections_.find(remote_name);
+    const bool first_load = it == remoteSections_.end();
+    if (first_load) {
+        it = remoteSections_.emplace(remote_name, std::make_shared<nixlRemoteSection>(remote_name))
+                 .first;
+    }
+    const auto ret = it->second->loadRemoteData(&sd, backendEngines_);
+    if (ret != NIXL_SUCCESS && first_load) {
+        invalidateRemoteMDLocked(remote_name);
+    }
     return ret;
 }
 
 nixl_status_t
-nixlAgent::sendLocalMD (const nixl_opt_args_t* extra_params) const {
-    nixl_blob_t myMD;
-    nixl_status_t ret = getLocalMD(myMD);
-    if (ret < 0) {
-        NIXL_ERROR_FUNC << "error getting local metadata with status " << ret;
-        return ret;
-    }
+nixlAgent::invalidateRemoteMD(const std::string &remote_agent) {
+    return data->invalidateRemoteMD(remote_agent);
+}
 
-    // If IP is provided, use socket-based communication
-    if (extra_params && !extra_params->ipAddr.empty()) {
-        data->enqueueCommWork(std::make_tuple(SOCK_SEND, extra_params->ipAddr, extra_params->port, std::move(myMD)));
-        return NIXL_SUCCESS;
-    }
-
-#if HAVE_ETCD
-    // If no IP is provided, use etcd (now via thread)
-    if (data->useEtcd_) {
-        data->enqueueCommWork(std::make_tuple(ETCD_SEND, default_metadata_label, 0, std::move(myMD)));
-        return NIXL_SUCCESS;
-    }
-    NIXL_ERROR_FUNC << "invalid parameters to be used for either socket or ETCD";
-    return NIXL_ERR_INVALID_PARAM;
-#else
-    NIXL_ERROR_FUNC
-        << "sendLocalMD: ETCD is not supported and socket information was not provided either";
-    return NIXL_ERR_NOT_SUPPORTED;
-#endif // HAVE_ETCD
+nixl_status_t
+nixlAgent::sendLocalMD(const nixl_opt_args_t *extra_params) const {
+    // Metadata exchange is owned by the manager, which routes to P2P when a peer
+    // address is given, otherwise to the configured name-addressed backend.
+    return data->md_.sendLocalMD(extra_params);
 }
 
 nixl_status_t
 nixlAgent::sendLocalPartialMD(const nixl_reg_dlist_t &descs,
-                              const nixl_opt_args_t* extra_params) const {
-    nixl_blob_t myMD;
-    nixl_status_t ret = getLocalPartialMD(descs, myMD, extra_params);
-    if (ret < 0) {
-        NIXL_ERROR_FUNC << "error getting local partial metadata with status " << ret;
-        return ret;
-    }
-
-    // If IP is provided, use socket-based communication
-    if (extra_params && !extra_params->ipAddr.empty()) {
-        data->enqueueCommWork(std::make_tuple(SOCK_SEND, extra_params->ipAddr, extra_params->port, std::move(myMD)));
-        return NIXL_SUCCESS;
-    }
-
-#if HAVE_ETCD
-    // If no IP is provided, use etcd (now via thread)
-    if (data->useEtcd_) {
-        if (!extra_params || extra_params->metadataLabel.empty()) {
-            NIXL_ERROR_FUNC << "metadata label is required for etcd send of local partial metadata";
-            return NIXL_ERR_INVALID_PARAM;
-        }
-        data->enqueueCommWork(std::make_tuple(ETCD_SEND, extra_params->metadataLabel, 0, std::move(myMD)));
-        return NIXL_SUCCESS;
-    }
-    NIXL_ERROR_FUNC << "invalid parameters to be used for either socket or ETCD";
-    return NIXL_ERR_INVALID_PARAM;
-#else
-    NIXL_ERROR_FUNC << "ETCD is not supported and socket information was not provided either";
-    return NIXL_ERR_NOT_SUPPORTED;
-#endif // HAVE_ETCD
+                              const nixl_opt_args_t *extra_params) const {
+    return data->md_.sendLocalPartialMD(descs, extra_params);
 }
 
 nixl_status_t
 nixlAgent::fetchRemoteMD (const std::string remote_name,
                           const nixl_opt_args_t* extra_params) {
     NIXL_TRACE_SCOPE(
-        trace_span, data->tracer_.get(), "nixl::fetchRemoteMD", nixl::trace::Kind::Metadata);
-    NIXL_TRACE_ATTR(trace_span, "remote_agent", std::string_view{remote_name});
+        span, data->tracer(), Record::FetchRemoteMd, {AttributeKey::RemoteAgent, remote_name});
 
-    // If IP is provided, use socket-based communication
-    if (extra_params && !extra_params->ipAddr.empty()) {
-        data->enqueueCommWork(std::make_tuple(SOCK_FETCH, extra_params->ipAddr, extra_params->port, ""));
-        return NIXL_SUCCESS;
-    }
-
-#if HAVE_ETCD
-    // If no IP is provided, use etcd via thread with watch capability
-    if (data->useEtcd_) {
-        std::string metadata_label = extra_params && !extra_params->metadataLabel.empty() ?
-                                     extra_params->metadataLabel :
-                                     default_metadata_label;
-        data->enqueueCommWork(std::make_tuple(ETCD_FETCH, std::move(metadata_label), 0, remote_name));
-        return NIXL_SUCCESS;
-    }
-    NIXL_ERROR_FUNC << "invalid parameters to be used for either socket or ETCD";
-    return NIXL_ERR_INVALID_PARAM;
-#else
-    NIXL_ERROR_FUNC << "ETCD is not supported and socket information was not provided either";
-    return NIXL_ERR_NOT_SUPPORTED;
-#endif // HAVE_ETCD
+    return data->md_.fetchRemoteMD(remote_name, extra_params);
 }
 
 nixl_status_t
 nixlAgent::invalidateLocalMD (const nixl_opt_args_t* extra_params) const {
-    // If IP is provided, use socket-based communication
-    if (extra_params && !extra_params->ipAddr.empty()) {
-        data->enqueueCommWork(std::make_tuple(SOCK_INVAL, extra_params->ipAddr, extra_params->port, ""));
-        return NIXL_SUCCESS;
-    }
-
-#if HAVE_ETCD
-    // If no IP is provided, use etcd via thread
-    if (data->useEtcd_) {
-        data->enqueueCommWork(std::make_tuple(ETCD_INVAL, "", 0, ""));
-        return NIXL_SUCCESS;
-    }
-    NIXL_ERROR_FUNC << "invalid parameters to be used for either socket or ETCD";
-    return NIXL_ERR_INVALID_PARAM;
-#else
-    NIXL_ERROR_FUNC << "ETCD is not supported and socket information was not provided either";
-    return NIXL_ERR_NOT_SUPPORTED;
-#endif // HAVE_ETCD
+    return data->md_.invalidateLocalMD(extra_params);
 }
 
 nixl_status_t
@@ -1840,7 +2084,7 @@ nixlAgent::checkRemoteMD (const std::string remote_name,
     nixl_meta_dlist_t dummy(descs.getType());
     // We only add to data->remoteBackends_ if data->backendEngines_[backend] exists
     for (const auto &[backend, conn_info] : data->remoteBackends_[remote_name]) {
-        if (rem_sec_it->second.populate(descs, data->backendEngines_[backend].get(), dummy) ==
+        if (rem_sec_it->second->populate(descs, data->backendEngines_[backend].get(), dummy) ==
             NIXL_SUCCESS) {
             return NIXL_SUCCESS;
         }
@@ -1850,21 +2094,70 @@ nixlAgent::checkRemoteMD (const std::string remote_name,
     return NIXL_ERR_NOT_FOUND;
 }
 
-backend_set_t
+backend_mask_t
 nixlAgentData::getBackends(const nixl_opt_args_t *opt_args,
                            const nixlMemSection &section,
-                           nixl_mem_t mem_type) {
+                           nixl_mem_t mem_type) const {
+    backend_mask_t backends = 0;
     if (opt_args && !opt_args->backends.empty()) {
-        backend_set_t backends;
         for (const auto &backend : opt_args->backends) {
-            backends.insert(backend->engine);
+            backends |= backendIds_.mask(backend->getEngine());
         }
 
         return backends;
     }
 
     const auto mem_type_backends = section.queryBackends(mem_type);
-    return mem_type_backends ? *mem_type_backends : backend_set_t{};
+    if (mem_type_backends) {
+        for (const auto &backend : *mem_type_backends) {
+            if (!backend->supportsCapability(nixl_backend_capability_t::TRANSFORM)) {
+                backends |= backendIds_.mask(backend);
+            }
+        }
+    }
+
+    return backends;
+}
+
+nixl_status_t
+nixlAgentData::selectBackendAndPopulateDescs(const nixl_opt_args_t *extra_params,
+                                             const nixl_xfer_dlist_t &local_descs,
+                                             const nixl_xfer_dlist_t &remote_descs,
+                                             const nixlRemoteSection &remote_section,
+                                             nixlBackendEngine *&engine,
+                                             nixl_meta_dlist_t &initiator_descs,
+                                             nixl_meta_dlist_t &target_descs) const {
+    const bool requested = extra_params && !extra_params->backends.empty();
+    backend_mask_t backends = getBackends(extra_params, localSection_, local_descs.getType());
+    if (!requested) {
+        // Keep only the backends that also support the remote memory
+        backends &= getBackends(nullptr, remote_section, remote_descs.getType());
+    }
+
+    const std::string_view backend_str = requested ? "requested backend" : "backend";
+    if (backends == 0) {
+        NIXL_ERROR_FUNC << "no " << backend_str << " found to be able to do the transfer";
+        return NIXL_ERR_NOT_FOUND;
+    }
+
+    // Currently we loop through and find first local match. Can use a
+    // preference list or more exhaustive search.
+    while (backends != 0) {
+        nixlBackendEngine *backend = backendIds_.popFirstFrom(backends);
+        // If populate fails, it clears the resp before return
+        const auto ret1 = localSection_.populate(local_descs, backend, initiator_descs);
+        const auto ret2 = remote_section.populate(remote_descs, backend, target_descs);
+
+        if ((ret1 == NIXL_SUCCESS) && (ret2 == NIXL_SUCCESS)) {
+            NIXL_DEBUG << "Selected backend: " << backend->getType();
+            engine = backend;
+            return NIXL_SUCCESS;
+        }
+    }
+
+    NIXL_ERROR_FUNC << "no " << backend_str
+                    << " has the required registrations to be able to do the transfer";
+    return NIXL_ERR_NOT_FOUND;
 }
 
 nixl_status_t
@@ -1873,10 +2166,11 @@ nixlAgent::prepMemView(const nixl_remote_dlist_t &dlist,
                        const nixl_opt_args_t *extra_params) const {
     const auto desc_count = static_cast<size_t>(dlist.descCount());
     const auto mem_type = dlist.getType();
-    NIXL_TRACE_SCOPE(
-        trace_span, data->tracer_.get(), "nixl::prepMemView", nixl::trace::Kind::MemoryR);
-    NIXL_TRACE_ATTR(trace_span, "mem_type", static_cast<std::int64_t>(mem_type));
-    NIXL_TRACE_ATTR(trace_span, "desc_count", static_cast<std::int64_t>(desc_count));
+    NIXL_TRACE_SCOPE(span,
+                     data->tracer(),
+                     Record::PrepMemView,
+                     {AttributeKey::MemType, mem_type},
+                     {AttributeKey::DescCount, desc_count});
 
     nixl_remote_meta_dlist_t remote_meta_dlist{mem_type};
     nixlBackendEngine *engine{nullptr};
@@ -1901,7 +2195,7 @@ nixlAgent::prepMemView(const nixl_remote_dlist_t &dlist,
 
         if (engine) {
             // Engine has already been selected, add element to the remote metadata
-            const auto status = it->second.addElement(desc, engine, remote_meta_dlist);
+            const auto status = it->second->addElement(desc, engine, remote_meta_dlist);
             if (status != NIXL_SUCCESS) {
                 return status;
             }
@@ -1911,9 +2205,10 @@ nixlAgent::prepMemView(const nixl_remote_dlist_t &dlist,
 
         // Engine has not been selected yet, try to find a backend that can add an element to the
         // remote metadata
-        const auto backends = data->getBackends(extra_params, it->second, mem_type);
-        for (const auto &backend : backends) {
-            const auto status = it->second.addElement(desc, backend, remote_meta_dlist);
+        auto backends = data->getBackends(extra_params, *it->second, mem_type);
+        while (backends != 0) {
+            nixlBackendEngine *backend = data->backendIds_.popFirstFrom(backends);
+            const auto status = it->second->addElement(desc, backend, remote_meta_dlist);
             if (status == NIXL_SUCCESS) {
                 NIXL_DEBUG << "Selected backend: " << backend->getType();
                 engine = backend;
@@ -1946,10 +2241,11 @@ nixlAgent::prepMemView(const nixl_local_dlist_t &dlist,
                        nixlMemViewH &mvh,
                        const nixl_opt_args_t *extra_params) const {
     const auto mem_type = dlist.getType();
-    NIXL_TRACE_SCOPE(
-        trace_span, data->tracer_.get(), "nixl::prepMemView", nixl::trace::Kind::MemoryR);
-    NIXL_TRACE_ATTR(trace_span, "mem_type", static_cast<std::int64_t>(mem_type));
-    NIXL_TRACE_ATTR(trace_span, "desc_count", static_cast<std::int64_t>(dlist.descCount()));
+    NIXL_TRACE_SCOPE(span,
+                     data->tracer(),
+                     Record::PrepMemView,
+                     {AttributeKey::MemType, mem_type},
+                     {AttributeKey::DescCount, dlist.descCount()});
 
     nixl_meta_dlist_t meta_dlist{mem_type};
     nixlBackendEngine *engine{nullptr};
@@ -1959,8 +2255,9 @@ nixlAgent::prepMemView(const nixl_local_dlist_t &dlist,
     }
 
     const std::lock_guard lock_guard(data->lock);
-    const auto backends = data->getBackends(extra_params, data->localSection_, mem_type);
-    for (const auto &backend : backends) {
+    auto backends = data->getBackends(extra_params, data->localSection_, mem_type);
+    while (backends != 0) {
+        nixlBackendEngine *backend = data->backendIds_.popFirstFrom(backends);
         const auto status = data->localSection_.populate(dlist, backend, meta_dlist);
         if (status == NIXL_SUCCESS) {
             NIXL_DEBUG << "Selected backend: " << backend->getType();
@@ -1985,8 +2282,7 @@ nixlAgent::prepMemView(const nixl_local_dlist_t &dlist,
 
 void
 nixlAgent::releaseMemView(nixlMemViewH mvh) const {
-    NIXL_TRACE_SCOPE(
-        trace_span, data->tracer_.get(), "nixl::releaseMemView", nixl::trace::Kind::Generic);
+    NIXL_TRACE_SCOPE(span, data->tracer(), Record::ReleaseMemView);
 
     const std::lock_guard lock_guard(data->lock);
     const auto it = data->mvhToEngine.find(mvh);

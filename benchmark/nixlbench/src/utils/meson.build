@@ -18,19 +18,27 @@ utils_sources = [
   'neuron.h',
   'utils.cpp',
   'utils.h',
-  'scope_guard.h'
+  'scope_guard.h',
+  'memos_key.h'
 ]
 
 utils_deps = [
   openmp_dep,
   gflags_dep,
+  nixl_lib,
   tomlplusplus_dep,
-  dependency('dl', required: true)
+  dependency('dl', required: true),
 ]
+
+if raw_cli_available
+  utils_sources += ['raw_cli.cpp', 'raw_cli.h']
+  utils_deps += [cli11_dep]
+endif
 
 if cuda_available
   utils_deps += [cuda_dep]
-elif rocm_available
+endif
+if nixlbench_rocm_enabled
   utils_deps += [rocm_dep]
 endif
 
@@ -44,4 +52,3 @@ utils_dep = declare_dependency(
   dependencies: utils_deps,
   include_directories: inc_dir
 )
-

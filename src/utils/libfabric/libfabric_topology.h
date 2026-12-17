@@ -44,6 +44,7 @@ private:
     // System information
     int num_aws_accel; // AWS Trainium accelerators
     int num_nvidia_accel; // NVIDIA GPU accelerators
+    int num_amd_accel; // AMD GPU accelerators
     int num_numa_nodes;
     int num_devices;
 
@@ -80,13 +81,22 @@ private:
     nixl_status_t
     discoverAccelWithHwloc();
     nixl_status_t
-    discoverEfaDevicesWithHwloc();
+    discoverRDMADevicesWithHwloc();
     nixl_status_t
     buildAccelToEfaMapping();
     void
     buildNicInfoMap();
     void
     cleanupHwlocTopology();
+
+    // Neuron/EFA preflight helpers -- log an actionable NIXL_INFO/NIXL_WARN at plugin
+    // init time when the discovered Neuron accelerator count doesn't match the EFA NIC
+    // count. Called from discoverTopology() after accelerator + NIC discovery are done.
+    // See ai-dynamo/nixl#1994 for background.
+    void
+    neuronEfaPreflightForEfaProvider();
+    void
+    neuronEfaPreflightForNonEfaProvider();
 
     // Data structures for NIXL topology-aware grouping algorithm
     struct NicInfo {
@@ -102,6 +112,12 @@ private:
         uint16_t parent_switch_domain;
         uint8_t parent_switch_bus_id;
         size_t parent_switch_link_speed; // Gbps (decimal, as multiple of 10^9, not 2^30)
+        // True when this NIC meets every accelerator paired with it below a PCIe switch.
+        // buildTopologyAwareGrouping() sets it.
+        bool accel_via_pcie_switch;
+        // False when another NIC on the same NUMA node is nearer to its memory by pathDistance().
+        // markNumaNearestNics() sets it.
+        bool numa_nearest;
     };
 
     struct AccelInfo {
@@ -115,7 +131,6 @@ private:
     struct NicGroup {
         std::vector<NicInfo> nics;
         AccelInfo closest_accel;
-        hwloc_obj_t common_ancestor;
         bool has_accel;
     };
 
@@ -125,6 +140,11 @@ private:
     size_t avg_nic_speed; // average NIC speed
     size_t avg_nic_upstream_speed; // average NIC upstream link speed
     bool has_pcie_devices_;
+
+    // Kind of EFA device the "nics" setting keeps: "rdma" (the default) or "converged"
+    std::string nics_;
+    // True when the setting was given, even as an empty value
+    bool nics_set_;
 
     // NIXL topology-aware grouping algorithm methods
     nixl_status_t
@@ -136,6 +156,22 @@ private:
                        const std::vector<AccelInfo> &discovered_accel,
                        std::vector<NicGroup> &nic_groups);
 
+    // Leaves out the EFA devices of the kind the "nics" setting does not keep, rdma by default.
+    // RDMA devices are local to an accelerator, the ones accelerator grouping maps to it, and
+    // converged devices are local to none of the accelerators; converged keeps the RDMA devices
+    // when there is no converged device.
+    void
+    selectNics();
+
+    // Clears NicInfo::numa_nearest of the NICs farther from their NUMA node than another.
+    void
+    markNumaNearestNics();
+
+    // Moves the devices that no accelerator or NUMA node selects to the end of all_devices,
+    // so that rail 0, which carries notifications and handshakes, carries data as well.
+    void
+    orderUnusedDevicesLast();
+
     // hwloc helper methods
     std::string
     getPcieAddressFromHwlocPcidev(const hwloc_obj_attr_u::hwloc_pcidev_attr_s &pcidev) const;
@@ -146,7 +182,7 @@ private:
     bool
     isNeuronAccel(hwloc_obj_t obj) const;
     bool
-    isEfaDevice(hwloc_obj_t obj) const;
+    isAmdAccel(hwloc_obj_t obj) const;
 
     // retrieves line speed of NIC from map
     size_t
@@ -193,12 +229,48 @@ private:
     calcAvgNicUpstreamBandwidth();
 
 public:
-    nixlLibfabricTopology(); // Automatically discovers topology
+    // Automatically discovers topology. custom_params may carry "nics" (see selectNics()).
+    explicit nixlLibfabricTopology(const nixl_b_params_t &custom_params = nixl_b_params_t());
     ~nixlLibfabricTopology();
 
     // Accelerator-based queries (main interface)
     std::vector<std::string>
     getEfaDevicesForPci(const std::string &pci_bus_id) const;
+
+    // True when obj is a PCIe switch, that is a bridge whose upstream side is PCI.
+    // Applied to the common ancestor of two devices, it reports whether a PCIe path runs
+    // between them.
+    static bool
+    isPcieSwitch(hwloc_obj_t obj);
+
+    /**
+     * @brief Distance between two topology objects: the PCIe bridges on the path between them,
+     * plus every Package, Group or Die it crosses, not counting the object where the two paths
+     * meet.
+     * @param from The first object.
+     * @param to The second object.
+     * @param[out] meeting When not null, set to the object where the two paths meet.
+     * @return The distance, or -1 when either object is null or they share no ancestor.
+     */
+    static int
+    pathDistance(hwloc_obj_t from, hwloc_obj_t to, hwloc_obj_t *meeting = nullptr);
+
+    // True when this EFA device and the accelerator paired with it sit under a common
+    // PCIe switch, so the device reaches GPU memory over PCIe.
+    //
+    // A caller exporting a CUDA dmabuf combines this with the registration's
+    // iface == FI_HMEM_CUDA: it requests the GPU's PCIe aperture (BAR1) mapping when both
+    // hold, and the platform default mapping otherwise. The two mappings differ on a
+    // platform where GPU memory carries several address windows, such as GB200, where HBM
+    // is also mapped into the Grace CPU's coherent space and a device reaching HBM through
+    // the CPU addresses it through that window.
+    //
+    // Grouping pairs NICs with NVIDIA and AMD accelerators, so an AMD/ROCr host answers
+    // true here as well, and every device on a Trainium host answers false. An unknown
+    // device, a device grouping leaves unpaired, and a host where grouping stays idle all
+    // answer false.
+    bool
+    nicSharesPcieSwitchWithAccel(const std::string &efa_device) const;
 
     // System information
     int
@@ -211,14 +283,19 @@ public:
         return num_nvidia_accel;
     }
 
+    int
+    getNumAmdAccel() const {
+        return num_amd_accel;
+    }
+
     const std::vector<std::string> &
     getAllDevices() const {
         return all_devices;
     }
 
-    const std::string &
+    std::string
     getProviderName() const {
-        return provider_name;
+        return provider_name.empty() ? "libfabric" : provider_name;
     }
 
     // Validation
@@ -232,7 +309,13 @@ public:
 
     enum fi_hmem_iface
     getMrAttrIface(int device_id) const {
-        return (device_id < num_nvidia_accel) ? FI_HMEM_CUDA : FI_HMEM_NEURON;
+        if (device_id < num_nvidia_accel) {
+            return FI_HMEM_CUDA;
+        } else if (device_id < num_nvidia_accel + num_amd_accel) {
+            return FI_HMEM_ROCR;
+        } else {
+            return FI_HMEM_NEURON;
+        }
     }
 
     /** @brief Invalid NUMA node id constant. */
@@ -272,6 +355,14 @@ public:
                    uint16_t &parent_switch_domain,
                    uint8_t &parent_switch_bus_id,
                    size_t &parent_switch_link_speed) const;
+
+    /**
+     * @brief Queries whether an EFA device is among the devices nearest to its NUMA node's
+     * memory by pathDistance(). Only those carry NUMA-aware DRAM_SEG rails. An unknown device, or
+     * one not associated with a NUMA node, answers true.
+     */
+    bool
+    isNumaNearestDevice(const std::string &efa_device) const;
 
     /**
      * @brief Retrieves the average bandwidth limit per NUMA node. This bandwidth limit of a single

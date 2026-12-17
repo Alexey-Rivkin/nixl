@@ -24,13 +24,28 @@
 #include <unordered_set>
 #include <functional>
 #include <mutex>
+#include <array>
 #include <atomic>
 #include "libfabric_rail.h"
 
 #ifdef HAVE_CUDA
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_runtime.h>
+#else
 #include <cuda.h>
 #include <cuda_runtime.h>
 #endif
+#endif
+
+/** WRITEs prepared for one rail but not yet posted, so that a FI_MORE group is posted under a
+ * single endpoint-lock hold (see nixlLibfabricRail::postWriteBatch). Each entry owns its
+ * request until the batch is flushed or discarded.
+ */
+struct nixlLibfabricWriteBatch {
+    size_t rail_id = 0;
+    size_t count = 0;
+    std::array<nixlLibfabricPostRequest, NIXL_LIBFABRIC_FI_MORE_BATCH_SIZE> writes{};
+};
 
 // Forward declarations
 class nixlLibfabricTopology;
@@ -72,9 +87,11 @@ public:
     /** Initialize rail manager with topology discovery and create rails based on available
      * network devices
      * @param striping_threshold Size threshold for enabling multi-rail striping
+     * @param custom_params Backend parameters read during topology discovery
      * @throws std::runtime_error if initialization fails
      */
-    nixlLibfabricRailManager(size_t striping_threshold);
+    nixlLibfabricRailManager(size_t striping_threshold,
+                             const nixl_b_params_t &custom_params = nixl_b_params_t());
     /** Destroy rail manager and cleanup all resources */
     ~nixlLibfabricRailManager();
 
@@ -100,6 +117,11 @@ public:
      * NUMA node, and subsequently, if still not reaching user-specified limit, spills over to
      * adjacent NUMA nodes if required. If user override exceeds total machine network capacity,
      * then all rails will be used for DRAM_SEG memory type.
+     *
+     * - striping_threshold (matching environment variable NIXL_LIBFABRIC_STRIPING_THRESHOLD):
+     * Transfer size in bytes from which a transfer is split across all the rails selected for its
+     * buffer, instead of being posted on one of them. If not specified, the value given to the
+     * constructor is used.
      */
     nixl_status_t
     init(const nixl_b_params_t &custom_params);
@@ -132,6 +154,17 @@ public:
         return rails_.size();
     }
 
+    /** Round-robin index of a descriptor into a selection array of `count` entries.
+     * batch_write groups NIXL_LIBFABRIC_FI_MORE_BATCH_SIZE consecutive descriptors per entry.
+     * The FI_MORE flush precompute and the rail selection must agree, so both call this. */
+    static size_t
+    railSelectionIndex(size_t base_offset, int desc_idx, bool batch_write, size_t count) {
+        const size_t rr_idx = batch_write ?
+            (base_offset + static_cast<size_t>(desc_idx) / NIXL_LIBFABRIC_FI_MORE_BATCH_SIZE) :
+            (base_offset + static_cast<size_t>(desc_idx));
+        return rr_idx % count;
+    }
+
     // Memory registration management
     /** Register memory with topology-aware rail selection based on memory type and location
      * @param buffer Memory buffer to register
@@ -157,15 +190,20 @@ public:
     /** Deregister memory from specified rails
      * @param selected_rails List of rail IDs to deregister from
      * @param mr_list Memory registration handles to deregister
+     * @param mem_type Memory type the buffer was registered with
+     * @param device_id Device ID the buffer was registered with
      * @return NIXL_SUCCESS on success, error code on failure
      */
     nixl_status_t
     deregisterMemory(const std::vector<size_t> &selected_rails,
-                     const std::vector<struct fid_mr *> &mr_list);
+                     const std::vector<struct fid_mr *> &mr_list,
+                     nixl_mem_t mem_type,
+                     int device_id);
 
     // Connection Management APIs
     /** Insert addresses into address vectors for all rails
      * @param endpoints Remote endpoint addresses to insert
+     * @param agent_idx Local index of the agent owning these endpoints, for sender lookup
      * @param fi_addrs_out Libfabric address handles for inserted endpoints,
      *                     indexed by local rail id.
      * @param ep_names_out Local endpoint names for reference
@@ -173,6 +211,7 @@ public:
      */
     nixl_status_t
     insertAllAddresses(const std::vector<std::array<char, LF_EP_NAME_MAX_LEN>> &endpoints,
+                       uint32_t agent_idx,
                        std::unordered_map<size_t, std::vector<fi_addr_t>> &fi_addrs_out,
                        std::vector<char *> &ep_names_out);
     /** Clean up connection resources for rails
@@ -193,13 +232,21 @@ public:
      * @param remote_keys Remote access keys
      * @param remote_selected_endpoints Selected remote endpoints, where remote keys are registered
      * @param dest_addrs Destination addresses for each rail
-     * @param agent_idx Remote agent index for immediate data
      * @param xfer_id Transfer ID for tracking
      * @param completion_callback Callback for completion notification
      * @param submitted_count_out Number of requests successfully submitted
      * @param desc_idx Index of current descriptor within the transfer
-     * @param desc_count Total number of descriptors in the transfer
      * @param base_offset Pre-reserved round-robin offset from reserveBaseOffset()
+     * @param apply_fi_more Precomputed by the caller: true keeps a non-striped WRITE batched
+     *        (posted with FI_MORE); false flushes the rail's batch. The caller passes false for
+     *        a rail's last post and when a batch reaches NIXL_LIBFABRIC_FI_MORE_BATCH_SIZE.
+     *        Defaults to false so an unmarked descriptor flushes safely.
+     * @param device_id Device id when multi-GPU is enabled.
+     * @param is_cuda_device Specifies whether this is CUDA-VRAM transfer.
+     * @param write_batch Progress-thread-off only: when non-null, a non-striped WRITE is
+     *        prepared now but posted when its FI_MORE group ends (apply_fi_more false), when
+     *        the next write goes to another rail, or by flushWriteBatch(). submitted_count_out
+     *        then counts the writes actually posted during this call.
      * @return NIXL_SUCCESS on success, error code on failure
      */
     nixl_status_t
@@ -213,35 +260,64 @@ public:
                              const std::vector<uint64_t> &remote_keys,
                              const std::vector<size_t> &remote_selected_endpoints,
                              const std::unordered_map<size_t, std::vector<fi_addr_t>> &dest_addrs,
-                             uint16_t agent_idx,
                              uint16_t xfer_id,
-                             std::function<void()> completion_callback,
+                             std::function<void(nixl_status_t)> completion_callback,
                              size_t &submitted_count_out,
                              int desc_idx,
-                             int desc_count,
-                             size_t base_offset);
+                             size_t base_offset,
+                             bool apply_fi_more = false,
+                             int device_id = -1,
+                             bool is_cuda_vram = false,
+                             nixlLibfabricWriteBatch *write_batch = nullptr);
+
+    /** Post every write held in @p batch and empty it.
+     * @param posted_out Number of writes posted. On failure the unposted requests are released.
+     */
+    nixl_status_t
+    flushWriteBatch(nixlLibfabricWriteBatch &batch, size_t &posted_out);
+
+    /** Release the requests of every unposted write in @p batch and empty it (error paths). */
+    void
+    discardWriteBatch(nixlLibfabricWriteBatch &batch);
+
+    void
+    deferTransferRequest(nixlLibfabricReq::OpType op_type,
+                         uint16_t xfer_id,
+                         uint64_t fi_flags,
+                         fi_addr_t dest_addr,
+                         int device_id,
+                         bool is_cuda_vram,
+                         size_t rail_id,
+                         nixlLibfabricReq *req);
 
     /** Reserve a base offset for a transfer to ensure stable rail assignment
      *  across all descriptors in the transfer. Call once per postXfer. */
     size_t
     reserveBaseOffset();
-    /** Determine if striping should be used for given transfer size
+
+    /** True when a transfer of this size across this many rails is striped (split across the
+     *  rails) rather than posted on a single rail. A transfer smaller than the rail count is
+     *  never striped, because it cannot give every rail a chunk.
      * @param transfer_size Size of the transfer in bytes
-     * @return true if striping should be used, false for round-robin
+     * @param rail_count Number of rails selected for the transfer
      */
     bool
-    shouldUseStriping(size_t transfer_size) const;
+    usesStriping(size_t transfer_size, size_t rail_count) const {
+        return transfer_size >= striping_threshold_ && rail_count > 1 &&
+            transfer_size >= rail_count;
+    }
 
     // Control Message APIs
     /** Control message types for rail communication */
     enum class ControlMessageType : int {
         NOTIFICATION, ///< User notification message
+        HANDSHAKE, ///< Peer-idx assignment (NIXL_LIBFABRIC_MSG_HANDSHAKE)
+        XFER_ERROR, ///< Batch had unpostable writes (NIXL_LIBFABRIC_MSG_XFER_ERROR)
     };
     /** Send control message via control rail
      * @param msg_type Type of control message
      * @param req Control request with data buffer
      * @param dest_addr Destination address
-     * @param agent_idx Agent index for message routing
      * @param completion_callback Optional completion callback
      * @return NIXL_SUCCESS on success, error code on failure
      */
@@ -249,14 +325,26 @@ public:
     postControlMessage(ControlMessageType msg_type,
                        nixlLibfabricReq *req,
                        fi_addr_t dest_addr,
-                       uint16_t agent_idx = 0,
-                       std::function<void()> completion_callback = nullptr);
+                       std::function<void(nixl_status_t)> completion_callback = nullptr);
     // Progress APIs
+    /** How progressActiveRails() handles the calling thread's current CUDA device */
+    enum class ProgressCudaDevice {
+        /** Before progressing each rail, make the CUDA device of the VRAM registered on it
+         *  current, and leave it current. For threads NIXL owns (the progress thread). */
+        Set,
+        /** Like Set, then restore the caller's CUDA context before returning. For progress
+         *  driven from an application thread (progress thread disabled). */
+        SetAndRestore,
+    };
+
     /** Process completions on active rails only (optimized for CPU overhead)
+     * @param cuda_device  see ProgressCudaDevice. Same-host RMA through the shm peer provider
+     *                     runs CUDA IPC copies inside CQ progress, on the current CUDA device.
      * @return NIXL_SUCCESS if completions processed, NIXL_IN_PROG if none, error on failure
      */
     nixl_status_t
-    progressActiveRails();
+    progressActiveRails(ProgressCudaDevice cuda_device);
+
     /** Validate that all rails are properly initialized
      * @return NIXL_SUCCESS if all rails initialized, error code otherwise
      */
@@ -347,7 +435,29 @@ public:
     getRuntime() const;
 
 private:
+    /** Whether a registration of mem_type on device_id is counted in the rails' VRAM device
+     *  tracking (nixlLibfabricRail::addVramDevice) */
+    bool
+    tracksVramDevice(nixl_mem_t mem_type, int device_id) const;
+
     size_t striping_threshold_;
+
+    /** Mapping type that a VRAM registration requests when it exports a CUDA dmabuf. Auto
+     * takes a per-NIC verdict from the PCIe-path topology; ForcePcie and ForceDefault request
+     * the PCIe (BAR1) mapping and the platform default mapping on every device; Off registers
+     * by virtual address. init() sets the mode from the dmabuf_mapping parameter. */
+    enum class DmabufMappingMode { Auto, ForcePcie, ForceDefault, Off };
+    DmabufMappingMode dmabuf_mapping_mode_ = DmabufMappingMode::Auto;
+    // Whether the loaded libfabric's EFA provider bounds GDRCopy copies out of device memory by
+    // message size (libfabric 2.8 and later)
+    bool efa_bounds_gdrcopy_from_hmem_ = false;
+    // Per rail: whether a CUDA registration registers by virtual address instead of exporting
+    // a dmabuf (cudaAutoRegistersByVirtualAddress). Its inputs are fixed once init() has set
+    // the mapping mode, so init() computes it once instead of every registration doing so.
+    std::vector<bool> auto_registers_cuda_by_va_;
+
+    void
+    updateAutoRegistersCudaByVa();
 
     // System runtime type (determined once at initialization)
     fi_hmem_iface runtime_;

@@ -22,8 +22,12 @@
 
 #include <tuple>
 #include <iostream>
+#include <optional>
+#include <span>
 
 #include "nixl.h"
+#include "gpu/device_types.cuh"
+#include "monitors.h"
 #include "serdes/serdes.h"
 
 namespace py = pybind11;
@@ -138,7 +142,111 @@ throw_nixl_exception(const nixl_status_t &status) {
     }
 }
 
+namespace {
+
+// Wait without the GIL. When a signal interrupts poll, run the Python signal handlers,
+// which may raise, and otherwise resume waiting until the original deadline.
+std::vector<nixl::python::Notification>
+waitForNotifications(nixl::python::NotificationInbox &inbox, int timeout_ms) {
+    using Inbox = nixl::python::NotificationInbox;
+    if (timeout_ms < -1) {
+        throw std::invalid_argument("timeout_ms must be nonnegative or -1");
+    }
+    const Inbox::Deadline deadline = timeout_ms < 0 ?
+        Inbox::Deadline() :
+        Inbox::Deadline(Inbox::Clock::now() + std::chrono::milliseconds(timeout_ms));
+    for (;;) {
+        std::optional<std::vector<nixl::python::Notification>> batch;
+        {
+            const py::gil_scoped_release release;
+            batch = inbox.waitAny(deadline);
+        }
+        if (batch) {
+            return std::move(*batch);
+        }
+        if (PyErr_CheckSignals() != 0) {
+            throw py::error_already_set();
+        }
+    }
+}
+
+// Builds a compressed (strided) descriptor list from an Nx5 numpy array, where each row is a run
+// of `count` blocks of `len` bytes with consecutive block starts spaced `stride` bytes apart:
+// (addr, len, dev_id, stride, count). A dense run has stride == len.
+nixl_stride_dlist_t
+to_stride_dlist(nixl_mem_t mem, const py::array &descs) {
+    static_assert(sizeof(nixlStrideDesc) == 5 * sizeof(uint64_t), "nixlStrideDesc size mismatch");
+
+    if (descs.ndim() != 2 || descs.shape(1) != 5) {
+        throw std::invalid_argument("descs must be a Nx5 numpy array");
+    }
+    if (!py::dtype::of<uint64_t>().equal(descs.dtype()) &&
+        !py::dtype::of<int64_t>().equal(descs.dtype())) {
+        throw std::invalid_argument("descs must be a Nx5 numpy array of uint64 or int64");
+    }
+    if (!(descs.flags() & py::array::c_style)) {
+        throw std::invalid_argument("descs must be a C-contiguous numpy array");
+    }
+
+    size_t n = descs.shape(0);
+    nixl_stride_dlist_t new_list(mem, n);
+    if (n > 0) {
+        // The Nx5 array matches the nixlStrideDesc layout so we can simply memcpy
+        std::memcpy(&new_list[0], descs.data(), descs.size() * sizeof(uint64_t));
+    }
+
+    return new_list;
+}
+
+// Resolves a Python index into a descriptor list. Negative indices count from the end, and an
+// index outside the list raises IndexError, which is also what stops Python's iteration over it.
+template<typename dlistT>
+size_t
+checkedIndex(const dlistT &list, py::ssize_t i) {
+    const py::ssize_t n = list.descCount();
+    if (i < 0) {
+        i += n;
+    }
+    if (i < 0 || i >= n) {
+        throw py::index_error("descriptor list index out of range");
+    }
+    return static_cast<size_t>(i);
+}
+
+nixl_opt_args_t
+make_opt_args(const std::vector<uintptr_t> &backends) {
+    nixl_opt_args_t extra_params;
+    for (uintptr_t backend : backends) {
+        extra_params.backends.push_back(reinterpret_cast<nixlBackendH *>(backend));
+    }
+    return extra_params;
+}
+
+template<typename DlistT>
+uintptr_t
+prep_xfer_dlist(const nixlAgent &agent,
+                const std::string &agent_name,
+                const DlistT &descs,
+                const std::vector<uintptr_t> &backends) {
+    const nixl_opt_args_t extra_params = make_opt_args(backends);
+    nixlDlistH *handle = nullptr;
+    throw_nixl_exception(agent.prepXferDlist(agent_name, descs, handle, &extra_params));
+    return reinterpret_cast<uintptr_t>(handle);
+}
+
+template<typename DlistT>
+uintptr_t
+prep_mem_view(const nixlAgent &agent, const DlistT &dlist, const std::vector<uintptr_t> &backends) {
+    const nixl_opt_args_t extra_params = make_opt_args(backends);
+    nixlMemViewH mvh;
+    throw_nixl_exception(agent.prepMemView(dlist, mvh, &extra_params));
+    return reinterpret_cast<uintptr_t>(mvh);
+}
+} // namespace
+
 PYBIND11_MODULE(_bindings, m) {
+
+    using nixl::python::NotificationMonitor;
 
     // TODO: each nixl class and/or function can be documented in place
     m.doc() = "pybind11 NIXL plugin: Implements NIXL descriptors and lists, as well as bindings of "
@@ -147,6 +255,54 @@ PYBIND11_MODULE(_bindings, m) {
     m.attr("NIXL_INIT_AGENT") = NIXL_INIT_AGENT;
 
     m.attr("DEFAULT_COMM_PORT") = default_comm_port;
+
+    py::class_<NotificationMonitor>(
+        m, "_NotificationMonitor", "Wait on notifications routed by an agent's byte prefixes.")
+        .def(py::init<>())
+        .def("fd",
+             &NotificationMonitor::fd,
+             "Borrow the eventfd for poll or an event loop. When it becomes readable, "
+             "drain the monitor with wait_any(timeout_ms=0) instead of reading it. "
+             "Raises RuntimeError after close().")
+        .def("fileno", &NotificationMonitor::fd, "Same as fd(), for select and asyncio.")
+        .def("close",
+             &NotificationMonitor::close,
+             py::call_guard<py::gil_scoped_release>(),
+             "Remove all subscriptions, discard queued notifications, wake a waiter with "
+             "RuntimeError, and release the eventfd. Closing twice is allowed.")
+        .def(
+            "wait_any",
+            [](const NotificationMonitor &monitor, int timeout_ms) {
+                const auto inbox = monitor.inbox();
+                py::list notifications;
+                for (const auto &event : waitForNotifications(*inbox, timeout_ms)) {
+                    notifications.append(
+                        py::make_tuple(event.local, event.remote, py::bytes(event.message)));
+                }
+                return notifications;
+            },
+            py::arg("timeout_ms") = -1,
+            "Return all queued (local_agent, remote_agent, message) tuples. Waits until at "
+            "least one notification is queued. timeout_ms=0 drains without blocking, -1 "
+            "waits indefinitely, and a timeout returns an empty list. Raises RuntimeError "
+            "when the monitor is closed. Use one consumer per monitor.");
+
+    // Whether NIXL was built against a UCX with the GPU device API, which the
+    // prepMemView/releaseMemView path requires. Mirrors the meson
+    // HAVE_UCX_GPU_DEVICE_API gate so callers (and tests) can probe support.
+#ifdef HAVE_UCX_GPU_DEVICE_API
+    m.attr("HAVE_UCX_GPU_DEVICE_API") = true;
+#else
+    m.attr("HAVE_UCX_GPU_DEVICE_API") = false;
+#endif
+
+    py::enum_<nixl_gpu_level_t>(m, "nixl_gpu_level_t")
+        .value("THREAD", nixl_gpu_level_t::THREAD)
+        .value("WARP", nixl_gpu_level_t::WARP)
+        .value("BLOCK", nixl_gpu_level_t::BLOCK)
+        .value("GRID", nixl_gpu_level_t::GRID);
+    m.attr("NIXL_GPU_DEFER") = nixl_gpu_flags::defer;
+    m.attr("NIXL_GPU_REQUEST_BYTES") = sizeof(nixlGpuXferStatusH);
 
     // cast types
     py::enum_<nixl_thread_sync_t>(m, "nixl_thread_sync_t")
@@ -202,6 +358,12 @@ PYBIND11_MODULE(_bindings, m) {
         .def_readonly("totalBytes", &nixl_xfer_telem_t::totalBytes)
         .def_readonly("descCount", &nixl_xfer_telem_t::descCount);
 
+    py::class_<nixl_xfer_trace_info_t>(m, "nixlXferTraceInfo")
+        .def(py::init<>())
+        .def_readonly("requestId", &nixl_xfer_trace_info_t::requestId)
+        .def_readonly("execution", &nixl_xfer_trace_info_t::execution)
+        .def_readonly("traceparent", &nixl_xfer_trace_info_t::traceparent);
+
 
     py::register_exception<nixlNotPostedError>(m, "nixlNotPostedError");
     py::register_exception<nixlInvalidParamError>(m, "nixlInvalidParamError");
@@ -235,7 +397,9 @@ PYBIND11_MODULE(_bindings, m) {
                  nixl_xfer_dlist_t new_list(mem, n);
                  // We assume that the Nx3 array matches the nixlBasicDesc layout so we can simply
                  // memcpy
-                 std::memcpy(&new_list[0], descs.data(), descs.size() * sizeof(uint64_t));
+                 if (n > 0) {
+                     std::memcpy(&new_list[0], descs.data(), descs.size() * sizeof(uint64_t));
+                 }
 
                  return new_list;
              }),
@@ -267,13 +431,14 @@ PYBIND11_MODULE(_bindings, m) {
         .def("isEmpty", &nixl_xfer_dlist_t::isEmpty)
         .def(py::self == py::self)
         .def("__getitem__",
-             [](nixl_xfer_dlist_t &list, unsigned int i) -> py::tuple {
-                 nixlBasicDesc &desc = list[i];
+             [](nixl_xfer_dlist_t &list, py::ssize_t i) -> py::tuple {
+                 nixlBasicDesc &desc = list[checkedIndex(list, i)];
                  return py::make_tuple(desc.addr, desc.len, desc.devId);
              })
         .def("__setitem__",
-             [](nixl_xfer_dlist_t &list, unsigned int i, const py::tuple &desc) {
-                 list[i] = nixlBasicDesc(
+             [](nixl_xfer_dlist_t &list, py::ssize_t i, const py::tuple &desc) {
+                 const size_t idx = checkedIndex(list, i);
+                 list[idx] = nixlBasicDesc(
                      desc[0].cast<uintptr_t>(), desc[1].cast<size_t>(), desc[2].cast<uint64_t>());
              })
         .def("addDesc",
@@ -290,7 +455,9 @@ PYBIND11_MODULE(_bindings, m) {
              [](nixl_xfer_dlist_t &list, const py::tuple &desc) {
                  int ret = (nixl_status_t)list.getIndex(nixlBasicDesc(
                      desc[0].cast<uintptr_t>(), desc[1].cast<size_t>(), desc[2].cast<uint64_t>()));
-                 if (ret < 0) throw_nixl_exception((nixl_status_t)ret);
+                 if (ret < 0) {
+                     throw_nixl_exception((nixl_status_t)ret);
+                 }
                  return (int)ret;
              })
         .def("remDesc", &nixl_xfer_dlist_t::remDesc)
@@ -308,6 +475,65 @@ PYBIND11_MODULE(_bindings, m) {
                 nixl_xfer_dlist_t newObj = nixl_xfer_dlist_t(&serdes);
                 return newObj;
             }));
+
+    py::class_<nixl_remote_dlist_t>(m, "nixlRemoteDList")
+        .def(py::init<nixl_mem_t, int>(), py::arg("type"), py::arg("init_size") = 0)
+        .def(py::init([](nixl_mem_t mem, py::list descs) {
+                 nixl_remote_dlist_t new_list(mem, descs.size());
+                 for (size_t i = 0; i < descs.size(); i++) {
+                     if (!py::isinstance<py::tuple>(descs[i])) {
+                         throw py::type_error(
+                             "Each descriptor must be a tuple when provided as a list");
+                     }
+                     auto desc = py::reinterpret_borrow<py::tuple>(descs[i]);
+                     if (desc.size() != 4) {
+                         throw py::value_error(
+                             "Each descriptor must be (addr, len, dev_id, agent_name)");
+                     }
+                     new_list[i] = nixlRemoteDesc(desc[0].cast<uintptr_t>(),
+                                                  desc[1].cast<size_t>(),
+                                                  desc[2].cast<uint64_t>(),
+                                                  desc[3].cast<std::string>());
+                 }
+
+                 return new_list;
+             }),
+             py::arg("type"),
+             py::arg("descs").noconvert())
+        .def("getType", &nixl_remote_dlist_t::getType)
+        .def("descCount", &nixl_remote_dlist_t::descCount)
+        .def("isEmpty", &nixl_remote_dlist_t::isEmpty)
+        .def(py::self == py::self)
+        .def("__getitem__",
+             [](nixl_remote_dlist_t &list, py::ssize_t i) -> py::tuple {
+                 nixlRemoteDesc &desc = list[checkedIndex(list, i)];
+                 return py::make_tuple(desc.addr, desc.len, desc.devId, desc.remoteAgent);
+             })
+        .def("__setitem__",
+             [](nixl_remote_dlist_t &list, py::ssize_t i, const py::tuple &desc) {
+                 const size_t idx = checkedIndex(list, i);
+                 list[idx] = nixlRemoteDesc(desc[0].cast<uintptr_t>(),
+                                            desc[1].cast<size_t>(),
+                                            desc[2].cast<uint64_t>(),
+                                            desc[3].cast<std::string>());
+             })
+        .def("addDesc",
+             [](nixl_remote_dlist_t &list, const py::tuple &desc) {
+                 list.addDesc(nixlRemoteDesc(desc[0].cast<uintptr_t>(),
+                                             desc[1].cast<size_t>(),
+                                             desc[2].cast<uint64_t>(),
+                                             desc[3].cast<std::string>()));
+             })
+        .def("append",
+             [](nixl_remote_dlist_t &list, const py::tuple &desc) {
+                 list.addDesc(nixlRemoteDesc(desc[0].cast<uintptr_t>(),
+                                             desc[1].cast<size_t>(),
+                                             desc[2].cast<uint64_t>(),
+                                             desc[3].cast<std::string>()));
+             })
+        .def("remDesc", &nixl_remote_dlist_t::remDesc)
+        .def("clear", &nixl_remote_dlist_t::clear)
+        .def("print", &nixl_remote_dlist_t::print);
 
     py::class_<nixl_reg_dlist_t>(m, "nixlRegDList")
         .def(py::init<nixl_mem_t, int>(), py::arg("type"), py::arg("init_size") = 0)
@@ -363,16 +589,17 @@ PYBIND11_MODULE(_bindings, m) {
         .def("isEmpty", &nixl_reg_dlist_t::isEmpty)
         .def(py::self == py::self)
         .def("__getitem__",
-             [](nixl_reg_dlist_t &list, unsigned int i) -> py::tuple {
-                 nixlBlobDesc desc = list[i];
+             [](nixl_reg_dlist_t &list, py::ssize_t i) -> py::tuple {
+                 nixlBlobDesc desc = list[checkedIndex(list, i)];
                  return py::make_tuple(desc.addr, desc.len, desc.devId, py::bytes(desc.metaInfo));
              })
         .def("__setitem__",
-             [](nixl_reg_dlist_t &list, unsigned int i, const py::tuple &desc) {
-                 list[i] = nixlBlobDesc(desc[0].cast<uintptr_t>(),
-                                        desc[1].cast<size_t>(),
-                                        desc[2].cast<uint64_t>(),
-                                        desc[3].cast<std::string>());
+             [](nixl_reg_dlist_t &list, py::ssize_t i, const py::tuple &desc) {
+                 const size_t idx = checkedIndex(list, i);
+                 list[idx] = nixlBlobDesc(desc[0].cast<uintptr_t>(),
+                                          desc[1].cast<size_t>(),
+                                          desc[2].cast<uint64_t>(),
+                                          desc[3].cast<std::string>());
              })
         .def("addDesc",
              [](nixl_reg_dlist_t &list, const py::tuple &desc) {
@@ -394,7 +621,9 @@ PYBIND11_MODULE(_bindings, m) {
                                                       desc[1].cast<size_t>(),
                                                       desc[2].cast<uint64_t>(),
                                                       desc[3].cast<std::string>()));
-                 if (ret < 0) throw_nixl_exception((nixl_status_t)ret);
+                 if (ret < 0) {
+                     throw_nixl_exception((nixl_status_t)ret);
+                 }
                  return ret;
              })
         .def("trim", &nixl_reg_dlist_t::trim)
@@ -439,35 +668,58 @@ PYBIND11_MODULE(_bindings, m) {
 
     py::class_<nixlAgent>(m, "nixlAgent")
         .def(py::init<std::string, nixlAgentConfig>())
-        .def("getAvailPlugins",
-             [](nixlAgent &agent) -> std::vector<nixl_backend_t> {
-                 std::vector<nixl_backend_t> backends;
-                 throw_nixl_exception(agent.getAvailPlugins(backends));
-                 return backends;
-             })
-        .def("getPluginParams",
-             [](nixlAgent &agent,
-                const nixl_backend_t type) -> std::pair<nixl_b_params_t, std::vector<std::string>> {
-                 nixl_b_params_t params;
-                 nixl_mem_list_t mems;
-                 std::vector<std::string> mems_vec;
-                 throw_nixl_exception(agent.getPluginParams(type, mems, params));
-                 for (const auto &elm : mems)
-                     mems_vec.push_back(nixlEnumStrings::memTypeStr(elm));
-                 return std::make_pair(params, mems_vec);
-             })
-        .def("getBackendParams",
-             [](nixlAgent &agent,
-                uintptr_t backend) -> std::pair<nixl_b_params_t, std::vector<std::string>> {
-                 nixl_b_params_t params;
-                 nixl_mem_list_t mems;
-                 std::vector<std::string> mems_vec;
-                 throw_nixl_exception(
-                     agent.getBackendParams((nixlBackendH *)backend, mems, params));
-                 for (const auto &elm : mems)
-                     mems_vec.push_back(nixlEnumStrings::memTypeStr(elm));
-                 return std::make_pair(params, mems_vec);
-             })
+        .def(
+            "getAvailPlugins",
+            [](nixlAgent &agent) -> std::vector<nixl_backend_t> {
+                std::vector<nixl_backend_t> backends;
+                throw_nixl_exception(agent.getAvailPlugins(backends));
+                return backends;
+            },
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "getPluginParams",
+            [](nixlAgent &agent,
+               const nixl_backend_t type) -> std::pair<nixl_b_params_t, std::vector<std::string>> {
+                nixl_b_params_t params;
+                nixl_mem_list_t mems;
+                std::vector<std::string> mems_vec;
+                throw_nixl_exception(agent.getPluginParams(type, mems, params));
+                for (const auto &elm : mems) {
+                    mems_vec.push_back(nixlEnumStrings::memTypeStr(elm));
+                }
+                return std::make_pair(params, mems_vec);
+            },
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "getBackendParams",
+            [](nixlAgent &agent,
+               uintptr_t backend) -> std::pair<nixl_b_params_t, std::vector<std::string>> {
+                nixl_b_params_t params;
+                nixl_mem_list_t mems;
+                std::vector<std::string> mems_vec;
+                throw_nixl_exception(agent.getBackendParams((nixlBackendH *)backend, mems, params));
+                for (const auto &elm : mems) {
+                    mems_vec.push_back(nixlEnumStrings::memTypeStr(elm));
+                }
+                return std::make_pair(params, mems_vec);
+            },
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "getBackendCapabilities",
+            [](nixlAgent &agent, uintptr_t backend) -> std::vector<std::string> {
+                const nixl_backend_capability_t capabilities =
+                    agent.getBackendCapabilities((nixlBackendH *)backend);
+                // One name per set flag, in bit order.
+                std::vector<std::string> names;
+                for (uint64_t bit = 1; bit != 0; bit <<= 1) {
+                    const auto flag = static_cast<nixl_backend_capability_t>(bit);
+                    if ((capabilities & flag) != nixl_backend_capability_t::NONE) {
+                        names.emplace_back(nixlEnumStrings::backendCapabilityStr(flag));
+                    }
+                }
+                return names;
+            },
+            py::call_guard<py::gil_scoped_release>())
         .def(
             "createBackend",
             [](nixlAgent &agent,
@@ -550,15 +802,7 @@ PYBIND11_MODULE(_bindings, m) {
                std::string &agent_name,
                const nixl_xfer_dlist_t &descs,
                const std::vector<uintptr_t> &backends) -> uintptr_t {
-                nixlDlistH *handle = nullptr;
-                nixl_opt_args_t extra_params;
-
-                for (uintptr_t backend : backends)
-                    extra_params.backends.push_back((nixlBackendH *)backend);
-
-                throw_nixl_exception(agent.prepXferDlist(agent_name, descs, handle, &extra_params));
-
-                return (uintptr_t)handle;
+                return prep_xfer_dlist(agent, agent_name, descs, backends);
             },
             py::arg("agent_name"),
             py::arg("descs"),
@@ -569,19 +813,27 @@ PYBIND11_MODULE(_bindings, m) {
             [](nixlAgent &agent,
                const nixl_xfer_dlist_t &descs,
                const std::vector<uintptr_t> &backends) -> uintptr_t {
-                nixlDlistH *handle = nullptr;
-                nixl_opt_args_t extra_params;
-
-                for (uintptr_t backend : backends)
-                    extra_params.backends.push_back((nixlBackendH *)backend);
-
-                throw_nixl_exception(agent.prepXferDlist(descs, handle, &extra_params));
-
-                return (uintptr_t)handle;
+                return prep_xfer_dlist(agent, NIXL_INIT_AGENT, descs, backends);
             },
             py::arg("descs"),
             py::arg("backend") = std::vector<uintptr_t>({}),
             py::call_guard<py::gil_scoped_release>())
+        .def(
+            "prepXferDlist",
+            [](nixlAgent &agent,
+               std::string &agent_name,
+               nixl_mem_t mem,
+               const py::array &descs,
+               const std::vector<uintptr_t> &backends) -> uintptr_t {
+                const nixl_stride_dlist_t stride_descs = to_stride_dlist(mem, descs);
+
+                py::gil_scoped_release release;
+                return prep_xfer_dlist(agent, agent_name, stride_descs, backends);
+            },
+            py::arg("agent_name"),
+            py::arg("mem_type"),
+            py::arg("descs").noconvert(),
+            py::arg("backend") = std::vector<uintptr_t>({}))
         .def(
             "makeXferReq",
             [](nixlAgent &agent,
@@ -592,9 +844,16 @@ PYBIND11_MODULE(_bindings, m) {
                py::object remote_indices,
                const std::string &notif_msg,
                const std::vector<uintptr_t> &backends,
-               bool skip_desc_merge) -> uintptr_t {
+               bool skip_desc_merge,
+               const py::bytes &custom_param) -> uintptr_t {
                 nixlXferReqH *handle = nullptr;
                 nixl_opt_args_t extra_params;
+                extra_params.customParam = static_cast<std::string>(custom_param);
+
+                if (!local_side || !remote_side) {
+                    throw nixlInvalidParamError(
+                        "local_side and remote_side must be valid pointers");
+                }
 
                 for (uintptr_t backend : backends)
                     extra_params.backends.push_back((nixlBackendH *)backend);
@@ -606,39 +865,44 @@ PYBIND11_MODULE(_bindings, m) {
                 std::vector<int> local_indices_vec;
                 std::vector<int> remote_indices_vec;
 
-                auto init_indices_lambda = [](py::object &indices) -> std::vector<int> {
+                auto indices_to_span = [](const py::object &indices,
+                                          std::vector<int> &backing) -> std::span<const int> {
                     if (py::isinstance<py::array>(indices)) {
-                        auto indices_array = indices.cast<py::array_t<uint32_t>>();
+                        const auto indices_array = indices.cast<py::array>();
                         if (indices_array.ndim() != 1)
                             throw std::invalid_argument("indices numpy array must be 1D");
-                        if (!py::dtype::of<uint32_t>().equal(indices_array.dtype()) &&
-                            !py::dtype::of<int32_t>().equal(indices_array.dtype()))
-                            throw std::invalid_argument(
-                                "indices numpy array must be 1D of uint32 or int32");
-                        if (!(indices_array.flags() & py::array::c_style))
-                            throw std::invalid_argument("indices numpy array must be C-contiguous");
-                        // We assume that the indices array matches the nixlBasicDesc layout so we
-                        // can simply memcpy
-                        std::vector<int> ret(indices_array.size());
-                        std::memcpy(ret.data(),
-                                    indices_array.data(),
-                                    indices_array.size() * sizeof(uint32_t));
-                        return ret;
-                    } else {
-                        return indices.cast<std::vector<int>>();
+
+                        if (py::dtype::of<int>().equal(indices_array.dtype()) &&
+                            (indices_array.flags() & py::array::c_style)) {
+                            return std::span<const int>(
+                                static_cast<const int *>(indices_array.data()),
+                                static_cast<size_t>(indices_array.size()));
+                        }
+
+                        // TODO: compatibility with previous version, to be removed
+                        using int_array_t =
+                            py::array_t<int, py::array::c_style | py::array::forcecast>;
+                        const auto converted = indices.cast<int_array_t>();
+                        backing.assign(converted.data(), converted.data() + converted.size());
+                        return std::span<const int>(backing);
                     }
+                    backing = indices.cast<std::vector<int>>();
+                    return std::span<const int>(backing);
                 };
 
-                local_indices_vec = init_indices_lambda(local_indices);
-                remote_indices_vec = init_indices_lambda(remote_indices);
+                const auto local_span = indices_to_span(local_indices, local_indices_vec);
+                const auto remote_span = indices_to_span(remote_indices, remote_indices_vec);
+
+                const auto local_dlist = reinterpret_cast<nixlDlistH *>(local_side);
+                const auto remote_dlist = reinterpret_cast<nixlDlistH *>(remote_side);
 
                 {
                     py::gil_scoped_release release;
                     throw_nixl_exception(agent.makeXferReq(operation,
-                                                           (nixlDlistH *)local_side,
-                                                           local_indices_vec,
-                                                           (nixlDlistH *)remote_side,
-                                                           remote_indices_vec,
+                                                           *local_dlist,
+                                                           local_span,
+                                                           *remote_dlist,
+                                                           remote_span,
                                                            handle,
                                                            &extra_params));
                 }
@@ -652,7 +916,9 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("remote_indices"),
             py::arg("notif_msg") = std::string(""),
             py::arg("backend") = std::vector<uintptr_t>({}),
-            py::arg("skip_desc_merg") = false)
+            py::arg("skip_desc_merg") = false,
+            py::kw_only(),
+            py::arg("custom_param") = py::bytes())
         .def(
             "createXferReq",
             [](nixlAgent &agent,
@@ -661,9 +927,11 @@ PYBIND11_MODULE(_bindings, m) {
                const nixl_xfer_dlist_t &remote_descs,
                const std::string &remote_agent,
                const std::string &notif_msg,
-               const std::vector<uintptr_t> &backends) -> uintptr_t {
+               const std::vector<uintptr_t> &backends,
+               const py::bytes &custom_param) -> uintptr_t {
                 nixlXferReqH *handle = nullptr;
                 nixl_opt_args_t extra_params;
+                extra_params.customParam = static_cast<std::string>(custom_param);
 
                 for (uintptr_t backend : backends)
                     extra_params.backends.push_back((nixlBackendH *)backend);
@@ -671,10 +939,9 @@ PYBIND11_MODULE(_bindings, m) {
                 if (notif_msg.size() > 0) {
                     extra_params.notif = notif_msg;
                 }
-                nixl_status_t ret = agent.createXferReq(
-                    operation, local_descs, remote_descs, remote_agent, handle, &extra_params);
-
-                throw_nixl_exception(ret);
+                py::gil_scoped_release release;
+                throw_nixl_exception(agent.createXferReq(
+                    operation, local_descs, remote_descs, remote_agent, handle, &extra_params));
                 return (uintptr_t)handle;
             },
             py::arg("operation"),
@@ -683,7 +950,8 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("remote_agent"),
             py::arg("notif_msg") = std::string(""),
             py::arg("backend") = std::vector<uintptr_t>({}),
-            py::call_guard<py::gil_scoped_release>())
+            py::kw_only(),
+            py::arg("custom_param") = py::bytes())
         .def(
             "estimateXferCost",
             [](nixlAgent &agent, uintptr_t reqh) -> std::tuple<int64_t, int64_t, int> {
@@ -695,7 +963,8 @@ PYBIND11_MODULE(_bindings, m) {
                 throw_nixl_exception(ret);
                 return std::make_tuple(duration.count(), err_margin.count(), int(method));
             },
-            py::arg("req_handle"))
+            py::arg("req_handle"),
+            py::call_guard<py::gil_scoped_release>())
         .def(
             "postXferReq",
             [](nixlAgent &agent, uintptr_t reqh, std::string notif_msg) -> nixl_status_t {
@@ -729,25 +998,77 @@ PYBIND11_MODULE(_bindings, m) {
                 throw_nixl_exception(ret);
                 return telemetry;
             },
-            py::arg("reqh"))
-        .def("queryXferBackend",
-             [](nixlAgent &agent, uintptr_t reqh) -> uintptr_t {
-                 nixlBackendH *backend = nullptr;
-                 throw_nixl_exception(agent.queryXferBackend((nixlXferReqH *)reqh, backend));
-                 return (uintptr_t)backend;
-             })
-        .def("releaseXferReq",
-             [](nixlAgent &agent, uintptr_t reqh) -> nixl_status_t {
-                 nixl_status_t ret = agent.releaseXferReq((nixlXferReqH *)reqh);
-                 throw_nixl_exception(ret);
-                 return ret;
-             })
-        .def("releasedDlistH",
-             [](nixlAgent &agent, uintptr_t handle) -> nixl_status_t {
-                 nixl_status_t ret = agent.releasedDlistH((nixlDlistH *)handle);
-                 throw_nixl_exception(ret);
-                 return ret;
-             })
+            py::arg("reqh"),
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "getXferTraceInfo",
+            [](nixlAgent &agent, uintptr_t reqh) -> std::optional<nixl_xfer_trace_info_t> {
+                nixl_xfer_trace_info_t info;
+                const nixl_status_t ret = agent.getXferTraceInfo((nixlXferReqH *)reqh, info);
+                if (ret == NIXL_ERR_NOT_FOUND) {
+                    return std::nullopt;
+                }
+                throw_nixl_exception(ret);
+                return info;
+            },
+            py::arg("reqh"),
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "queryXferBackend",
+            [](nixlAgent &agent, uintptr_t reqh) -> uintptr_t {
+                nixlBackendH *backend = nullptr;
+                throw_nixl_exception(agent.queryXferBackend((nixlXferReqH *)reqh, backend));
+                return (uintptr_t)backend;
+            },
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "cancelXferReq",
+            [](nixlAgent &agent, uintptr_t reqh) {
+                if (!reqh) {
+                    throw nixlInvalidParamError("transfer request handle is null");
+                }
+                agent.cancelXferReq(*(nixlXferReqH *)reqh);
+            },
+            py::arg("reqh"),
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "releaseXferReq",
+            [](nixlAgent &agent, uintptr_t reqh) -> nixl_status_t {
+                nixl_status_t ret = agent.releaseXferReq((nixlXferReqH *)reqh);
+                throw_nixl_exception(ret);
+                return ret;
+            },
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "releasedDlistH",
+            [](nixlAgent &agent, uintptr_t handle) -> nixl_status_t {
+                nixl_status_t ret = agent.releasedDlistH((nixlDlistH *)handle);
+                throw_nixl_exception(ret);
+                return ret;
+            },
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "addNotifMonitor",
+            [](nixlAgent &agent,
+               NotificationMonitor &monitor,
+               std::string local,
+               py::bytes prefix) {
+                const std::string native_prefix = prefix;
+                const py::gil_scoped_release release;
+                throw_nixl_exception(monitor.subscribe(agent, std::move(local), native_prefix));
+            },
+            py::arg("monitor"),
+            py::arg("local_agent"),
+            py::arg("prefix"))
+        .def(
+            "removeNotifMonitor",
+            [](nixlAgent &agent, NotificationMonitor &monitor, py::bytes prefix) {
+                const std::string native_prefix = prefix;
+                const py::gil_scoped_release release;
+                return monitor.unsubscribe(agent, native_prefix);
+            },
+            py::arg("monitor"),
+            py::arg("prefix"))
         .def(
             "getNotifs",
             [](nixlAgent &agent,
@@ -800,7 +1121,10 @@ PYBIND11_MODULE(_bindings, m) {
              [](nixlAgent &agent) -> py::bytes {
                  // python can only interpret text strings
                  std::string ret_str("");
-                 throw_nixl_exception(agent.getLocalMD(ret_str));
+                 {
+                     py::gil_scoped_release release;
+                     throw_nixl_exception(agent.getLocalMD(ret_str));
+                 }
                  return py::bytes(ret_str);
              })
         .def(
@@ -817,7 +1141,10 @@ PYBIND11_MODULE(_bindings, m) {
                     extra_params.backends.push_back((nixlBackendH *)backend);
                 extra_params.includeConnInfo = inc_conn_info;
 
-                throw_nixl_exception(agent.getLocalPartialMD(descs, ret_str, &extra_params));
+                {
+                    py::gil_scoped_release release;
+                    throw_nixl_exception(agent.getLocalPartialMD(descs, ret_str, &extra_params));
+                }
                 return py::bytes(ret_str);
             },
             py::arg("descs"),
@@ -833,7 +1160,18 @@ PYBIND11_MODULE(_bindings, m) {
                  }
                  return py::bytes(remote_name);
              })
-        .def("invalidateRemoteMD", &nixlAgent::invalidateRemoteMD)
+        .def(
+            "invalidateRemoteMD",
+            [](nixlAgent &agent, const std::string &remote_agent) -> nixl_status_t {
+                const nixl_status_t ret = agent.invalidateRemoteMD(remote_agent);
+                // Not finding the agent is a normal outcome, e.g. after the peer invalidated it
+                if (ret == NIXL_ERR_NOT_FOUND) {
+                    return ret;
+                }
+                throw_nixl_exception(ret);
+                return ret;
+            },
+            py::call_guard<py::gil_scoped_release>())
         .def(
             "sendLocalMD",
             [](nixlAgent &agent, std::string ip_addr, int port) {
@@ -909,5 +1247,32 @@ PYBIND11_MODULE(_bindings, m) {
             py::arg("ip_addr") = std::string(""),
             py::arg("port") = 0,
             py::call_guard<py::gil_scoped_release>())
-        .def("checkRemoteMD", &nixlAgent::checkRemoteMD);
+        .def("checkRemoteMD", &nixlAgent::checkRemoteMD, py::call_guard<py::gil_scoped_release>())
+        .def(
+            "prepMemView",
+            [](nixlAgent &agent,
+               const nixl_xfer_dlist_t &dlist,
+               const std::vector<uintptr_t> &backends) -> uintptr_t {
+                return prep_mem_view(agent, dlist, backends);
+            },
+            py::arg("dlist"),
+            py::arg("backends") = std::vector<uintptr_t>({}),
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "prepMemView",
+            [](nixlAgent &agent,
+               const nixl_remote_dlist_t &dlist,
+               const std::vector<uintptr_t> &backends) -> uintptr_t {
+                return prep_mem_view(agent, dlist, backends);
+            },
+            py::arg("dlist"),
+            py::arg("backends") = std::vector<uintptr_t>({}),
+            py::call_guard<py::gil_scoped_release>())
+        .def(
+            "releaseMemView",
+            [](nixlAgent &agent, uintptr_t mvh) {
+                agent.releaseMemView(reinterpret_cast<nixlMemViewH>(mvh));
+            },
+            py::arg("mvh"),
+            py::call_guard<py::gil_scoped_release>());
 }

@@ -27,6 +27,7 @@
 #include <variant>
 #include <vector>
 #include <optional>
+#include <nixl_types.h>
 #include <toml++/toml.hpp>
 #include <utils/common/nixl_time.h>
 #include "runtime/runtime.h"
@@ -56,10 +57,11 @@
             exit(EXIT_FAILURE);                                                        \
         }                                                                              \
     } while (0)
+
 #elif HAVE_ROCM
 #include <hip/hip_runtime.h>
 
-#define CHECK_CUDA_ERROR(result, message)                                      \
+#define CHECK_HIP_ERROR(result, message)                                       \
     do {                                                                       \
         const auto _r = (result);                                              \
         if (_r != hipSuccess) {                                                \
@@ -68,6 +70,7 @@
             exit(EXIT_FAILURE);                                                \
         }                                                                      \
     } while (0)
+
 #endif
 
 // TODO: This is true for CX-7, need support for other CX cards and NVLink
@@ -80,6 +83,13 @@
 #define XFERBENCH_INITIATOR_BUFFER_ELEMENT 0xbb
 #define XFERBENCH_TARGET_BUFFER_ELEMENT 0xaa
 
+// CUDA warp size, to derive Device API group number from block_threads
+#define XFERBENCH_DEVICE_WARP_SIZE 32
+
+// Device API execution modes
+#define XFERBENCH_DEVICE_MODE_DIRECT "direct"
+#define XFERBENCH_DEVICE_MODE_PROXY "proxy"
+
 // Runtime types
 #define XFERBENCH_RT_ETCD "ETCD"
 #define XFERBENCH_RT_ASIO "ASIO"
@@ -89,15 +99,20 @@
 #define XFERBENCH_BACKEND_LIBFABRIC "LIBFABRIC"
 #define XFERBENCH_BACKEND_GDS "GDS"
 #define XFERBENCH_BACKEND_GDS_MT "GDS_MT"
+#define XFERBENCH_BACKEND_AIS "AIS"
 #define XFERBENCH_BACKEND_POSIX "POSIX"
 #define XFERBENCH_BACKEND_GPUNETIO "GPUNETIO"
-#define XFERBENCH_BACKEND_MOONCAKE "Mooncake"
+#define XFERBENCH_BACKEND_MOONCAKE "MOONCAKE"
 #define XFERBENCH_BACKEND_HF3FS "HF3FS"
 #define XFERBENCH_BACKEND_OBJ "OBJ"
+#define XFERBENCH_BACKEND_REDIS "REDIS"
+#define XFERBENCH_BACKEND_WQS "WQS"
 #define XFERBENCH_BACKEND_GUSLI "GUSLI"
 #define XFERBENCH_BACKEND_UCCL "UCCL"
 #define XFERBENCH_BACKEND_AZURE_BLOB "AZURE_BLOB"
 #define XFERBENCH_BACKEND_INFINIA "INFINIA"
+#define XFERBENCH_BACKEND_DOCA_MEMOS "DOCA_MEMOS"
+#define XFERBENCH_BACKEND_DAOS "DAOS"
 
 // POSIX API types
 #define XFERBENCH_POSIX_API_AIO "AIO"
@@ -127,6 +142,7 @@
 // Operation types
 #define XFERBENCH_OP_READ "READ"
 #define XFERBENCH_OP_WRITE "WRITE"
+#define XFERBENCH_OP_QUERY "QUERY"
 
 // Mode types
 #define XFERBENCH_MODE_SG "SG"
@@ -141,12 +157,26 @@
 #define XFERBENCH_WORKER_NIXL "nixl"
 #define XFERBENCH_WORKER_NVSHMEM "nvshmem"
 
+// Randomization location modes
+#define XFERBENCH_RANDOMIZE_LOCATION_MODE_NONE "none"
+#define XFERBENCH_RANDOMIZE_LOCATION_MODE_BLOCK_ALIGNED "blockaligned"
+#define XFERBENCH_RANDOMIZE_LOCATION_MODE_BYTE_ALIGNED "bytealigned"
+
 #define IS_PAIRWISE_AND_SG()                                 \
     (XFERBENCH_SCHEME_PAIRWISE == xferBenchConfig::scheme && \
      XFERBENCH_MODE_SG == xferBenchConfig::mode)
 #define IS_PAIRWISE_AND_MG()                                 \
     (XFERBENCH_SCHEME_PAIRWISE == xferBenchConfig::scheme && \
      XFERBENCH_MODE_MG == xferBenchConfig::mode)
+#define IS_MANY_TO_ONE_AND_MG()                                 \
+    (XFERBENCH_SCHEME_MANY_TO_ONE == xferBenchConfig::scheme && \
+     XFERBENCH_MODE_MG == xferBenchConfig::mode)
+
+struct xferBenchIterationPlan {
+    int warmup_iter;
+    int num_iter;
+    int descriptor_depth;
+};
 
 class xferBenchConfig {
 public:
@@ -167,6 +197,7 @@ public:
     static size_t max_block_size;
     static size_t start_batch_size;
     static size_t max_batch_size;
+    static int batch_repeat;
     static int num_iter;
     static int large_blk_iter_ftr;
     static int warmup_iter;
@@ -175,12 +206,18 @@ public:
     static size_t progress_threads;
     static std::string device_list;
     static std::string etcd_endpoints;
+    static int etcd_barrier_poll_ms;
     static std::string asio_address; // IPv4
     static uint16_t asio_port;
+    static uint32_t asio_recv_timeout_s; // Seconds
+    static std::string randomize_location_mode;
+    static uint64_t randomize_location_mode_seed;
     static std::string benchmark_group;
     static std::string filepath;
     static std::string filenames;
     static bool enable_vmm;
+    static bool vmm_gdr_capable;
+    static int use_localized;
     static bool use_hugepages;
     static int num_files;
     static std::string posix_api_type;
@@ -195,6 +232,11 @@ public:
     static int gds_mt_num_threads;
     static std::string gpunetio_device_list;
     static std::string gpunetio_oob_list;
+    static std::string gpunetio_gid_index;
+    static std::string gpunetio_oob_port;
+    static int gpunetio_data_qp_count;
+    static std::string gpunetio_write_stripe;
+    static uint64_t gpunetio_write_stripe_min_bytes;
     static long page_size;
     static std::string obj_access_key;
     static std::string obj_secret_key;
@@ -209,16 +251,63 @@ public:
     static size_t obj_crt_min_limit;
     static bool obj_accelerated_enable;
     static std::string obj_accelerated_type;
+    static std::string wqs_unix_path;
+    static uint64_t wqs_staging_pool_bytes;
+    static uint64_t wqs_max_inflight;
+    static uint64_t wqs_max_batch_entries;
+    static uint64_t wqs_payload_bytes;
+    static std::string wqs_key_prefix;
     static std::string azure_blob_account_url;
     static std::string azure_blob_container_name;
     static std::string azure_blob_connection_string;
-    static std::string infinia_config_file;
+    static std::string daos_pool;
+    static std::string daos_container;
+    static std::string daos_system;
+    static std::string daos_mount_path;
+    static std::string daos_object_class;
+    static std::string daos_object_class_hint;
+    static std::string daos_progress_cpu_affinity;
+    static uint64_t daos_chunk_size;
+    static uint64_t daos_oclass_id;
+    static uint64_t daos_num_event_queues;
+    static uint64_t daos_max_inflight_per_queue;
+    static uint64_t daos_submission_batch_size;
+    static uint64_t daos_completion_batch_size;
     static int hf3fs_iopool_size;
     static std::string gusli_client_name;
     static int gusli_max_simultaneous_requests;
     static std::string gusli_config_file;
     static std::string gusli_device_byte_offsets;
     static std::string gusli_device_security;
+    static bool gusli_try_use_uring;
+    // Opaque plugin parameters are populated only by the raw CLI path.
+    static std::optional<nixl_b_params_t> plugin_parameters;
+    static bool use_device_api;
+    static int block_threads;
+    static int device_channel_num;
+    static std::string device_mode;
+    static uint32_t device_proxy_threads;
+    static bool device_api_mixed;
+
+    /* Number of independent groups Device API kernel runs with. */
+    static int
+    deviceGroupNum();
+
+    /* Parallel workers split iterations across both CPU and Device API. */
+    static int
+    workerNum();
+    static std::string doca_memos_device_name;
+    static int doca_memos_num_tasks;
+    static std::string doca_memos_nguid;
+
+    /* Per-worker iterations and descriptor slots needed by either execution phase. */
+    static xferBenchIterationPlan
+    iterationPlan(size_t block_size);
+    // Cached set of memory segment types reported by the selected backend.
+    // Populated pre-instantiation in loadParams via getPluginParams, then refreshed
+    // post-instantiation by the worker via getBackendParams (so LIBFABRIC's runtime-added
+    // VRAM_SEG is picked up). The storage/object/block predicates derive from this list.
+    static nixl_mem_list_t backend_mems;
 
     static int
     parseConfig(int argc, char *argv[]);
@@ -230,10 +319,16 @@ public:
     printSeparator(const char sep = '-');
     static std::vector<std::string>
     parseDeviceList();
+    // Storage taxonomy predicates. All three derive from backend_mems and are safe to
+    // call before the backend is instantiated (using plugin-reported mems) and after
+    // (using engine-reported mems). They return false when backend_mems is empty,
+    // which covers the nvshmem worker case.
     static bool
     isStorageBackend();
     static bool
     isObjStorageBackend();
+    static bool
+    isBlkStorageBackend();
 
 protected:
     static int
@@ -296,6 +391,9 @@ public:
     clear();
 
 private:
+    double
+    nearestRank(size_t pct);
+
     std::vector<double> samples;
 };
 
@@ -365,6 +463,8 @@ private:
     buildCommonAzCliBlobParams(const std::string &blob_name);
 
 public:
+    static bool
+    debugEnabled(); // Whether NIXLBENCH_LOG_LEVEL is DEBUG or TRACE
     static void
     setRT(xferBenchRT *rt);
     static void
@@ -376,6 +476,8 @@ public:
     static bool
     putObj(size_t buffer_size, const std::string &name);
     static bool
+    putRedis(size_t buffer_size, const std::string &key);
+    static bool
     getObj(const std::string &name);
     static bool
     rmObj(const std::string &name);
@@ -385,6 +487,12 @@ public:
     getObjS3(const std::string &name);
     static bool
     rmObjS3(const std::string &name);
+    static bool
+    putObjDaos(size_t buffer_size, const std::string &name);
+    static bool
+    getObjDaos(const std::string &name);
+    static bool
+    rmObjDaos(const std::string &name);
 
     static bool
     checkConsistency(std::vector<std::vector<xferBenchIOV>> &desc_lists);

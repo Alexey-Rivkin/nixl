@@ -24,8 +24,10 @@
 #include "nixl_types.h"
 #include "nixl_params.h"
 #include "nixl_descriptors.h"
+#include "nixl_notif.h"
 #include <chrono>
 #include <memory>
+#include <span>
 
 /**
  * @class nixlAgent
@@ -94,6 +96,18 @@ class nixlAgent {
                           nixl_b_params_t &params) const;
 
         /**
+         * @brief  Get the capabilities of a created backend, such as whether it supports
+         *         operations with other agents or notifications. Capabilities belong to the
+         *         backend instance and can depend on its initialization parameters.
+         *
+         * @param  backend Backend handle returned by createBackend
+         * @return Combination of nixl_backend_capability_t flags, or
+         *         nixl_backend_capability_t::NONE if no backend handle is provided
+         */
+        [[nodiscard]] nixl_backend_capability_t
+        getBackendCapabilities(const nixlBackendH *backend) const;
+
+        /**
          * @brief  Instantiate a backend engine object based on the corresponding parameters
          *
          * @param  type          Backend type
@@ -121,6 +135,10 @@ class nixlAgent {
          * @brief  Deregister a memory/storage from NIXL. If a list of backends hints is provided
          *         (via extra_params), the deregistration is limited to the specified backends.
          *         Each descriptor in the list should match a descriptor used during registration.
+         *         Prepped descriptor lists, memory views and transfer requests that use the
+         *         deregistered memory become invalid: they can only be released afterwards and
+         *         must be re-created. This also applies if the call fails. No transfer using
+         *         the memory may be in progress.
          *
          * @param  descs         Descriptor list of the buffers to be deregistered
          * @param  extra_params  Optional additional parameters used in deregistering memory
@@ -197,11 +215,51 @@ class nixlAgent {
                       nixlDlistH *&dlist_hndl,
                       const nixl_opt_args_t *extra_params = nullptr) const;
         /**
+         * @brief  Prepare a pre-compressed (strided) descriptor list for transfer requests.
+         *
+         *         This is a fast path equivalent of the nixl_xfer_dlist_t overload for callers
+         *         that already know the regular (strided) layout of their memory (e.g. a KV
+         *         cache). Each run is a (addr, len, devId, stride, count) tuple describing
+         *         `count` blocks of `len` bytes spaced `stride` bytes apart, so NIXL skips the
+         *         per-block expand+merge pass. The resulting handle indexes the flattened block
+         *         space, matching what the expanded overload would produce.
+         *         Each run must be covered by one registered memory region, including gaps:
+         *         [addr, addr + (count - 1) * stride + len).
+         *
+         * @param  agent_name       Agent name as a string for preparing xfer handle
+         * @param  descs            The strided descriptor list to be prepared for transfer requests
+         * @param  dlist_hndl [out] The prepared descriptor list handle for this transfer request
+         * @param  extra_params     Optional additional parameters used in preparing dlist handle
+         * @return nixl_status_t    Error code if call was not successful
+         */
+        nixl_status_t
+        prepXferDlist(const std::string &agent_name,
+                      const nixl_stride_dlist_t &descs,
+                      nixlDlistH *&dlist_hndl,
+                      const nixl_opt_args_t *extra_params = nullptr) const;
+        /**
+         * @brief  Prepare a local pre-compressed (strided) descriptor list for transfer requests.
+         *
+         *         Each run must be covered by one registered memory region, including gaps:
+         *         [addr, addr + (count - 1) * stride + len).
+         *
+         * @param  descs            The strided descriptor list to be prepared for transfer requests
+         * @param  dlist_hndl [out] The prepared descriptor list handle for this transfer request
+         * @param  extra_params     Optional additional parameters used in preparing dlist handle
+         * @return nixl_status_t    Error code if call was not successful
+         */
+        nixl_status_t
+        prepXferDlist(const nixl_stride_dlist_t &descs,
+                      nixlDlistH *&dlist_hndl,
+                      const nixl_opt_args_t *extra_params = nullptr) const;
+        /**
          * @brief  Make a transfer request `req_handl` by selecting indices from already
          *         prepared descriptor list handles. NIXL automatically determines the backend
-         *         that can perform the transfer. If a list of backends hints is provided
-         *         (via extra_params), the selection is limited to the specified backends.
-         *         Optionally, a notification message can also be provided through extra_params.
+         *         that can perform the transfer. With no hints, NIXL skips backends that
+         *         transform data. With hints in extra_params, NIXL selects from the specified
+         *         backends. Optionally, a notification message can also be provided.
+         *
+         * @deprecated Use the overload taking nixlDlistH references and std::span indices.
          *
          * @param  operation        Operation for transfer (e.g., NIXL_WRITE)
          * @param  local_side       Local prepared descriptor list handle
@@ -220,6 +278,20 @@ class nixlAgent {
                      const std::vector<int> &remote_indices,
                      nixlXferReqH* &req_hndl,
                      const nixl_opt_args_t* extra_params = nullptr) const;
+
+        /**
+         * @overload
+         * @brief Span-based overload of makeXferReq. Transforming backends require explicit hints.
+         */
+        nixl_status_t
+        makeXferReq(nixl_xfer_op_t operation,
+                    const nixlDlistH &local_side,
+                    std::span<const int> local_indices,
+                    const nixlDlistH &remote_side,
+                    std::span<const int> remote_indices,
+                    nixlXferReqH *&req_hndl,
+                    const nixl_opt_args_t *extra_params = nullptr) const;
+
         /**
          * @brief  A combined API, to create a transfer request from two descriptor lists.
          *         NIXL will prepare each side and create a transfer handle `req_hndl`.
@@ -237,6 +309,7 @@ class nixlAgent {
          *         createXfer will result in repeated computation, such as validity checks and
          *         pre-processing done in the preparation step. If a list of backends hints is
          *         provided (via extra_params), the selection is limited to the specified backends.
+         *         Without hints, NIXL skips backends that transform data.
          *         Optionally, a notification message can also be provided through extra_params.
          *
          * @param  operation      Operation for transfer (e.g., NIXL_WRITE)
@@ -311,6 +384,18 @@ class nixlAgent {
         getXferTelemetry(const nixlXferReqH *req_hndl, nixl_xfer_telem_t &telemetry) const;
 
         /**
+         * @brief  Get the trace identity of `req_hndl`, as its trace records carry it.
+         *
+         * @param  req_hndl      Transfer request handle obtained from makeXferReq/createXferReq
+         * @param  info [out]    Output trace identity, set only on success
+         * @return nixl_status_t NIXL_ERR_NOT_FOUND if the request has no trace identity
+         *                       or its latest post was not recorded, or another error
+         *                       code if call was not successful
+         */
+        nixl_status_t
+        getXferTraceInfo(const nixlXferReqH *req_hndl, nixl_xfer_trace_info_t &info) const;
+
+        /**
          * @brief  Query the backend associated with `req_hndl`. E.g., if for genNotif
          *         the same backend as a transfer is desired.
          *
@@ -323,11 +408,35 @@ class nixlAgent {
                           nixlBackendH* &backend) const;
 
         /**
+         * @brief  Ask the backend to cancel the in-flight request `req_hndl`. The transfer owns
+         *         the buffers until getXferStatus() returns a terminal status. The return
+         *         codes of getXferStatus() keep their meaning. Cancellation only makes
+         *         NIXL_ERR_CANCELED more likely. If the backend cannot cancel, nothing
+         *         happens and the transfer runs to completion.
+         *
+         * @param  req_hndl      Transfer request handle
+         */
+        void
+        cancelXferReq(nixlXferReqH &req_hndl) const;
+
+        /**
          * @brief  Release the transfer request `req_hndl`. If the transfer is active,
-         *         it will be canceled, or return an error if the transfer cannot be aborted.
+         *         return an error without canceling it.
+         *
+         * On NIXL_ERR_REPOST_ACTIVE, the caller retains ownership of the handle.
+         * Keep the agents, transfer buffers, and memory registrations alive. For a
+         * pending transfer, poll getXferStatus() and retry release after completion.
+         * A transfer still reported in progress, including an in-flight notification,
+         * cannot be released. Release never cancels an active transfer.
+         * Release refusal can also indicate a backend failure; it does not
+         * guarantee that retry will eventually succeed.
+         * Failed-transfer recovery and teardown with outstanding handles are
+         * backend-specific; do not treat agent destruction as a completion barrier.
          *
          * @param  req_hndl      Transfer request handle to be released
-         * @return nixl_status_t Error code if call was not successful
+         * @return NIXL_SUCCESS if released, NIXL_ERR_REPOST_ACTIVE if the transfer
+         *         is still active or the backend
+         *         refused release. Only success invalidates the handle.
          */
         nixl_status_t
         releaseXferReq (nixlXferReqH* req_hndl) const;
@@ -393,6 +502,45 @@ class nixlAgent {
         /*** Notification Handling ***/
 
         /**
+         * @brief Intercept received notifications on backends supporting notification callbacks.
+         *
+         * Prefixes are byte strings matched at the start of the notification. Nonempty
+         * prefixes cannot overlap. An empty prefix registers a default handler for messages
+         * with no matching prefix. Registration fails while an overlapping prefix, or another
+         * default, is registered; deregister it first to replace it.
+         * A matching notification always goes to its callback. Messages that match no
+         * registration remain available through getNotifs().
+         * Registration is allowed before a backend is created and affects future backends.
+         * Registration and deregistration wait for running callbacks of this agent.
+         * The agent owns its registrations and drops any that remain when it is destroyed.
+         * The same callback can be registered with several prefixes.
+         * Callbacks run on the receiving backend's progress thread when it has one. Otherwise
+         * they run inside the application's NIXL calls that drive progress, such as
+         * getNotifs() or transfer status checks.
+         * A callback must not call any NIXL agent function or wait for another thread that
+         * does, because that can deadlock. It must hand off any non-trivial, blocking or slow
+         * work to another thread, so that it does not stall the backend's progress. See
+         * nixlNotifCallback.
+         *
+         * @param  prefix    Notification prefix, copied by the agent
+         * @param  callback  Receives the matching notifications. The agent keeps a reference
+         *                   until the registration is removed or the agent is destroyed
+         * @return NIXL_ERR_INVALID_PARAM for an overlapping prefix, an existing default, or
+         *         a null callback
+         */
+        [[nodiscard]] nixl_status_t
+        registerNotifCallback(std::string_view prefix, std::shared_ptr<nixlNotifCallback> callback);
+
+        /**
+         * @brief Remove the registration with exactly this prefix after any running callbacks
+         *        of this agent finish.
+         *
+         * @return NIXL_ERR_NOT_FOUND if no callback is registered with this prefix
+         */
+        [[nodiscard]] nixl_status_t
+        deregisterNotifCallback(std::string_view prefix) noexcept;
+
+        /**
          * @brief  Add entries to the input notifications list (can be non-empty), which is a map
          *         from agent name to a list of notification received from that agent. Elements
          *         are released within the agent after this call. Optionally, a list of backends
@@ -456,6 +604,9 @@ class nixlAgent {
         /**
          * @brief  Load other agent's metadata and unpack it internally. Now the local
          *         agent can initiate transfers towards the remote agent.
+         *         If an existing peer's memory section is rejected, its prior registrations
+         *         remain loaded. Connection information is processed separately. Explicitly
+         *         invalidate the peer before loading an overlapping replacement.
          *
          * @param  remote_metadata  Serialized metadata blob to be loaded
          * @param  agent_name [out] Agent name extracted from the loaded metadata blob
@@ -469,6 +620,9 @@ class nixlAgent {
          * @brief  Invalidate the remote agent metadata cached locally. This will
          *         disconnect from that agent if already connected, and no more
          *         transfers can be initiated towards that agent.
+         *         Existing transfer handles remain valid for polling completion
+         *         status and must still be released after reaching a terminal
+         *         status (releaseXferReq() refuses in-progress handles).
          *
          * @param  remote_agent  Remote agent name to invalidate its metadata blob
          * @return nixl_status_t Error code if call was not successful

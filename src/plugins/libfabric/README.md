@@ -35,6 +35,52 @@ Validated compatibility with:
 
 Any other Libfabric providers should also work but have not been validated in production environments. Community validation and feedback are highly appreciated!
 
+### AWS Neuron (Trainium) requirements
+
+For `FI_HMEM_NEURON` (VRAM_SEG registration of Neuron device memory) the plugin requires **one EFA network interface per Neuron device** attached to the instance at launch time, so that each Neuron device has a paired EFA NIC for peer-direct RDMA.
+
+Not all Neuron instance sizes meet this requirement. In particular:
+
+| Instance type | Neuron devices | EFA interfaces | `FI_HMEM_NEURON` supported |
+|--|--|--|--|
+| `trn2.48xlarge` | 16 | 16 (one per Neuron device) | Yes, when launched with all 16 EFA NICs attached |
+| `trn2.3xlarge` | 1 | 1 (host-level EFA only) | **No** -- single host EFA cannot be routed to individual Neuron devices |
+| `trn3.*` | varies | varies | Match Neuron device count to EFA interface count |
+
+**Launching trn2.48xlarge with all EFA NICs:** the default `aws ec2 run-instances` invocation only attaches a single ENA (non-EFA) interface, even on instance types that support 16 EFA NICs. You must explicitly attach 16 EFA-typed network interfaces at launch time -- one per `NetworkCardIndex` (0-15). The launch spec's `NetworkInterfaces` array should contain 16 entries in this shape (values shown are illustrative; substitute real subnet and security-group IDs):
+
+```json
+{
+  "DeviceIndex": <0 for the primary interface, 1 for the rest>,
+  "NetworkCardIndex": <0..15>,
+  "InterfaceType": "efa",
+  "SubnetId": "subnet-xxxxxxxxxxxxxxxxx",
+  "Groups": ["sg-xxxxxxxxxxxxxxxxx"]
+}
+```
+
+Or generate the full 16-entry array programmatically with a short Python helper:
+
+```python
+import json
+nifs = [{"DeviceIndex": 0 if i == 0 else 1,
+         "NetworkCardIndex": i,
+         "InterfaceType": "efa",
+         "SubnetId": "subnet-xxxxxxxxxxxxxxxxx",
+         "Groups": ["sg-xxxxxxxxxxxxxxxxx"]} for i in range(16)]
+print(json.dumps({"NetworkInterfaces": nifs}, indent=2))
+```
+
+Verify on the running instance:
+
+```bash
+ls /sys/class/infiniband/ | wc -l          # should equal Neuron device count
+lspci | grep -c 'Elastic Fabric'           # same
+/opt/amazon/efa/bin/fi_info -p efa | grep -c '^provider:'  # non-zero
+```
+
+The plugin emits an `NIXL_WARN` at initialization time if it detects a Neuron accelerator count vs EFA NIC count mismatch, distinguishing the "wrong instance type" case (`trn2.3xlarge`-style, no per-device EFA in hardware) from the "instance launched without EFA NICs" case (missing `InterfaceType: efa` at `run-instances` time).
+
 ## Build Instructions
 
 ```bash
@@ -88,6 +134,8 @@ Notes:
 DRAM_SEG memory type, a subset of rails is selected, such that the bandwidth limit is enforced
 - The subset of rails being selected is made sure not to saturate any topmost PCIe switch of the NUMA node
 - The subset of rails being selected is limited to the NUMA node of the origin buffer
+- Only the EFA devices nearest to the NUMA node's memory are candidates, counting the PCIe bridges
+and CPU packages on the path; a device behind more bridges than another on the same node is left out
 - The subset of rails being selected each time uses different rails to ensure optimal resource utilization
 - Rail selection is thread-safe
 - If user override exceeds total topmost PCIe switch capacity, then additional rails are chosen from
@@ -107,6 +155,9 @@ The following table summarizes briefly the plugin's runtime configuration:
 | max_bw_per_dram_seg | Controls the bandwidth limit on DRAM_SEG memory type buffers per NUMA node | Backend init param or `NIXL_LIBFABRIC_MAX_BW_PER_DRAM_SEG` environment variable | integer | 100, 200 | Units are Gbps (Gigabits per second), auto-computed by PCIe topology, normally does not require user override |
 | num_threads | Enables a thread pool for parallel descriptor posting in postXfer | Backend init param | integer | 4, 8 | Default 0 keeps the serial posting path |
 | split_batch_size | Minimum descriptor count before postXfer uses the posting thread pool | Backend init param | integer | 1024, 4096 | Default 1024; only applies when num_threads is greater than 0 |
+| striping_threshold | Transfer size in bytes from which a transfer is split across all the rails selected for its buffer, instead of being posted on one of them | Backend init param or `NIXL_LIBFABRIC_STRIPING_THRESHOLD` environment variable | integer | 1048576, 16777216 | Default 131072 (128 KiB) |
+| dmabuf_mapping | Selects the CUDA dmabuf mapping type a VRAM_SEG registration exports for an EFA rail | Backend init param or `NIXL_LIBFABRIC_DMABUF_MAPPING` environment variable | auto, pcie, default, off | auto, off | Default auto takes a per-NIC verdict from the PCIe-path topology, and registers by virtual address on rails whose EFA device cannot reach CUDA memory (no GPU P2P, e.g. g6) when the loaded libfabric is 2.8 or newer, whose EFA provider bounds GDRCopy copies out of device memory, so copies into GPU memory keep GDRCopy; pcie and default force the GPU's PCIe aperture (BAR1) or the platform default mapping on every device; off registers by virtual address. Only applies to CUDA device memory on an EFA provider whose fabric carries libfabric API 1.20 or newer |
+| nics | Selects the RDMA or the converged EFA devices | Backend init param or `NIXL_LIBFABRIC_NICS` environment variable | rdma, converged | converged | Default rdma. An RDMA device is nearest to some GPU, counting the PCIe bridges and the CPU packages, groups and dies on the path; a converged device is nearest to none. The other kind's devices are left out, so every rail, rail 0 included, uses the chosen kind; only a device hwloc cannot place stays either way. converged uses the RDMA devices, with a warning, on a host that has no converged device. Agents that exchange data (for example a prefill and a decode server) need devices on one network: where the two kinds sit on separate networks, an agent using one kind cannot reach an agent using the other, and transfers fail. Set the same value on every agent, and on a mix of hosts check each agent's log for the devices it keeps, since converged can fall back to the RDMA devices on some of them. The environment variable wins over the backend parameter, even when empty; the value is case-insensitive, and an unknown or empty value falls back to rdma with a warning. Ignored for a provider other than efa, and where no GPU maps to an EFA device, such as on hosts without an NVIDIA or AMD GPU |
 
 ## API Reference
 

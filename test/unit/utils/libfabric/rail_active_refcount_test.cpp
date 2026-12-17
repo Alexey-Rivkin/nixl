@@ -26,6 +26,7 @@
 #include "libfabric_mock_stubs.h"
 
 #include <cassert>
+#include <cstdlib>
 #include <iostream>
 
 // Number of fake EFA devices to create
@@ -51,41 +52,7 @@ __wrap_fi_getinfo(uint32_t /*version*/,
                   const struct fi_info * /*hints*/,
                   struct fi_info **info) {
     // Build a linked list of NUM_FAKE_RAILS fake EFA devices
-    fi_info *head = nullptr;
-    fi_info *prev = nullptr;
-    for (size_t i = 0; i < NUM_FAKE_RAILS; ++i) {
-        fi_info *fi = malloc_zero<fi_info>();
-
-        fi->domain_attr = malloc_zero<fi_domain_attr>();
-        std::string name = "efa_" + std::to_string(i);
-        fi->domain_attr->name = strdup(name.c_str());
-
-        fi->fabric_attr = malloc_zero<fi_fabric_attr>();
-        fi->fabric_attr->prov_name = strdup("efa");
-        fi->fabric_attr->name = strdup("efa");
-
-        fi->ep_attr = malloc_zero<fi_ep_attr>();
-        fi->ep_attr->type = FI_EP_RDM;
-
-        fi->nic = malloc_zero<fid_nic>();
-        fi->nic->bus_attr = malloc_zero<fi_bus_attr>();
-        fi->nic->bus_attr->bus_type = FI_BUS_PCI;
-        fi->nic->bus_attr->attr.pci.domain_id = 0;
-        fi->nic->bus_attr->attr.pci.bus_id = static_cast<uint8_t>(i);
-        fi->nic->bus_attr->attr.pci.device_id = 0;
-        fi->nic->bus_attr->attr.pci.function_id = 0;
-
-        fi->nic->link_attr = malloc_zero<fi_link_attr>();
-        fi->nic->link_attr->speed = 100ull * NIXL_LIBFABRIC_GIGA;
-
-        if (prev) {
-            prev->next = fi;
-        } else {
-            head = fi;
-        }
-        prev = fi;
-    }
-    *info = head;
+    *info = mock_fi_info_chain(NUM_FAKE_RAILS, 100ull * NIXL_LIBFABRIC_GIGA);
     return 0;
 }
 
@@ -219,13 +186,13 @@ testRegisterDeregisterRefcount(nixlLibfabricRailManager &mgr) {
                 "active count unchanged after second register");
 
     // Deregister first — rails still active (refcount > 0)
-    st = mgr.deregisterMemory(selected_rails, mr_list);
+    st = mgr.deregisterMemory(selected_rails, mr_list, DRAM_SEG, 0);
     TEST_ASSERT(st == NIXL_SUCCESS, "first deregisterMemory succeeded");
     TEST_ASSERT(mgr.getActiveRailCount() == NUM_FAKE_RAILS,
                 "all rails still active after first deregister");
 
     // Deregister second — refcounts drop to 0, rails removed
-    st = mgr.deregisterMemory(selected_rails2, mr_list2);
+    st = mgr.deregisterMemory(selected_rails2, mr_list2, DRAM_SEG, 0);
     TEST_ASSERT(st == NIXL_SUCCESS, "second deregisterMemory succeeded");
     TEST_ASSERT(mgr.getActiveRailCount() == 0, "no active rails after full deregister");
 
@@ -253,7 +220,7 @@ testDeregisterFailureKeepsRailActive(nixlLibfabricRailManager &mgr) {
 
     // Make fi_close fail so deregisterMemory fails
     fi_mr_self_ops_stub.close = fi_mr_close_fail;
-    st = mgr.deregisterMemory(selected_rails, mr_list);
+    st = mgr.deregisterMemory(selected_rails, mr_list, DRAM_SEG, 0);
     fi_mr_self_ops_stub.close = fi_mr_close_stub;
 
     TEST_ASSERT(st != NIXL_SUCCESS, "deregisterMemory should fail");
@@ -261,8 +228,92 @@ testDeregisterFailureKeepsRailActive(nixlLibfabricRailManager &mgr) {
                 "all rails still active after failed deregister");
 
     // Clean up: successful deregister to reset state
-    st = mgr.deregisterMemory(selected_rails, mr_list);
+    st = mgr.deregisterMemory(selected_rails, mr_list, DRAM_SEG, 0);
     mgr.clearActiveRails();
+    return 0;
+}
+
+static int
+testVramDeviceSelection(nixlLibfabricRailManager &mgr) {
+    NIXL_INFO << "  testVramDeviceSelection";
+
+    nixlLibfabricRail &rail = mgr.getRail(0);
+    const int none = nixlLibfabricRail::VRAM_DEVICE_NONE;
+    TEST_ASSERT(rail.getVramDevice() == none, "no VRAM device before any registration");
+
+    rail.addVramDevice(-1);
+    TEST_ASSERT(rail.getVramDevice() == none, "negative device id ignored");
+
+    rail.addVramDevice(3);
+    TEST_ASSERT(rail.getVramDevice() == 3, "single device selected");
+
+    rail.addVramDevice(1);
+    TEST_ASSERT(rail.getVramDevice() == 1, "tie between devices 1 and 3 keeps the lower id");
+
+    rail.addVramDevice(3);
+    TEST_ASSERT(rail.getVramDevice() == 3, "device with more live registrations wins");
+
+    rail.removeVramDevice(3);
+    TEST_ASSERT(rail.getVramDevice() == 1, "back to a tie after a deregistration: lower id");
+
+    rail.removeVramDevice(1);
+    TEST_ASSERT(rail.getVramDevice() == 3, "device 1 fully deregistered: only device 3 left");
+
+    rail.removeVramDevice(7);
+    TEST_ASSERT(rail.getVramDevice() == 3, "removing an unknown device is a no-op");
+
+    rail.removeVramDevice(3);
+    TEST_ASSERT(rail.getVramDevice() == none, "no VRAM device after the last deregistration");
+
+    rail.addVramDevice(2);
+    TEST_ASSERT(rail.getVramDevice() == 2, "a new device is picked up after earlier ones are gone");
+    rail.removeVramDevice(2);
+    TEST_ASSERT(rail.getVramDevice() == none, "state cleared for later tests");
+
+    return 0;
+}
+
+static int
+testStripingThreshold(nixlLibfabricRailManager &mgr) {
+    NIXL_INFO << "  testStripingThreshold";
+
+    const size_t rails = NUM_FAKE_RAILS;
+    const size_t default_threshold = NIXL_LIBFABRIC_DEFAULT_STRIPING_THRESHOLD;
+
+    // mgr was built with a threshold of 0. A transfer smaller than the rail count still
+    // cannot give every rail a chunk, so it is posted on one rail.
+    TEST_ASSERT(!mgr.usesStriping(rails - 1, rails), "transfer smaller than the rail count");
+    TEST_ASSERT(mgr.usesStriping(rails, rails), "one byte per rail is enough to stripe");
+
+    struct {
+        const char *param; // striping_threshold value, nullptr when the parameter is absent
+        size_t transfer_size;
+        bool striped;
+    } cases[] = {
+        {nullptr, default_threshold - 1, false},
+        {nullptr, default_threshold, true},
+        {"128k", default_threshold - 1, false}, // malformed: the default stays
+        {"1048576", 1048575, false},
+        {"1048576", 1048576, true},
+        {"4096", 4095, false},
+        {"4096", 4096, true},
+    };
+
+    // The environment variable overrides the init parameter, so the cases below need it unset.
+    unsetenv("NIXL_LIBFABRIC_STRIPING_THRESHOLD");
+
+    for (const auto &c : cases) {
+        nixl_b_params_t params;
+        if (c.param) {
+            params["striping_threshold"] = c.param;
+        }
+        nixlLibfabricRailManager configured(default_threshold);
+        TEST_ASSERT(configured.init(params) == NIXL_SUCCESS, "rail manager init succeeded");
+        TEST_ASSERT(configured.usesStriping(c.transfer_size, rails) == c.striped,
+                    std::string("striping_threshold=") + (c.param ? c.param : "(absent)") +
+                        ", transfer of " + std::to_string(c.transfer_size) + " bytes");
+    }
+
     return 0;
 }
 
@@ -284,6 +335,12 @@ main() {
     if ((res = testMultipleRailsIndependent(mgr)) != 0) return res;
     if ((res = testRegisterDeregisterRefcount(mgr)) != 0) return res;
     if ((res = testDeregisterFailureKeepsRailActive(mgr)) != 0) return res;
+    if ((res = testVramDeviceSelection(mgr)) != 0) {
+        return res;
+    }
+    if ((res = testStripingThreshold(mgr)) != 0) {
+        return res;
+    }
 
     NIXL_INFO << "=== All rail active refcount tests PASSED ===";
     return 0;
